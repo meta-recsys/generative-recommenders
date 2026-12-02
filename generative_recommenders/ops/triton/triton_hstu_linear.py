@@ -17,6 +17,7 @@
 #!/usr/bin/env python3
 
 
+import os
 from typing import List, Optional, Tuple
 
 import torch
@@ -37,6 +38,13 @@ from generative_recommenders.ops.triton.triton_fp8 import (
     triton_quantize_fp8_per_row,
 )
 from generative_recommenders.ops.utils import maybe_register_custom_op
+
+
+def _skip_empty_rows_check() -> bool:
+    # Opt-in AOTI row counts can be unbacked SymInts; Triton handles empty grids.
+    if not torch.jit.is_scripting() and torch.compiler.is_compiling():
+        return os.environ.get("TRITON_JAGGED_ALLOW_EMPTY_UNDER_COMPILE") == "1"
+    return False
 
 
 def _get_layer_norm_mul_dropout_fwd_multirow_configs() -> List[triton.Config]:
@@ -1123,7 +1131,7 @@ def _triton_layer_norm_mul_dropout_fwd_impl(
         y = torch.empty_like(x)
     mean = torch.empty((N,), dtype=torch.float32, device=x.device)
     rstd = torch.empty((N,), dtype=torch.float32, device=x.device)
-    if N == 0:
+    if not _skip_empty_rows_check() and N == 0:
         return y, mean, rstd, torch.empty(0, dtype=x.dtype, device=x.device)
     # Less than 64KB per feature: enqueue fused kernel
     MAX_FUSED_SIZE = 65536 // x.element_size()
@@ -1304,7 +1312,7 @@ def triton_layer_norm_mul_dropout_fwd(
     # reads it, and the custom-op schema only requires a Tensor.
     assert use_rms_norm or bias.numel() == D
 
-    if N == 0:
+    if not _skip_empty_rows_check() and N == 0:
         D = x.shape[1]
         if concat_u and concat_x:
             y = torch.empty((0, 3 * D), dtype=x.dtype, device=x.device)
