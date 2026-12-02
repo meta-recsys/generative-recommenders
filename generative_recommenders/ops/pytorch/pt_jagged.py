@@ -284,3 +284,33 @@ def pytorch_replace_last_n_with_jagged(
     )
     right_values = values_right_safe.index_select(0, right_idx)
     return torch.where(in_replace_zone.unsqueeze(-1), right_values, values_left)
+
+
+def pytorch_concat_2D_jagged_jagged_with_capacity(
+    values_left: torch.Tensor,
+    offsets_left: torch.Tensor,
+    values_right: torch.Tensor,
+    offsets_right: torch.Tensor,
+    output_size: int,
+) -> torch.Tensor:
+    """Interleave logical tokens into a fixed-capacity, zero-padded output."""
+    offsets = offsets_left + offsets_right
+    positions = torch.arange(output_size, device=values_left.device)
+    batch_idx = torch.searchsorted(offsets[1:], positions, right=True)
+    local_pos = positions - offsets[batch_idx]
+    left_lengths = torch.nn.functional.pad(
+        offsets_left[1:] - offsets_left[:-1], (0, 1)
+    )[batch_idx]
+    is_left = local_pos < left_lengths
+    valid = positions < offsets[-1]
+    left_safe = torch.nn.functional.pad(values_left, (0, 0, 0, 1))
+    right_safe = torch.nn.functional.pad(values_right, (0, 0, 0, 1))
+    left_idx = torch.where(
+        valid & is_left, offsets_left[batch_idx] + local_pos, values_left.shape[0]
+    )
+    right_idx = torch.where(
+        valid & ~is_left,
+        offsets_right[batch_idx] + local_pos - left_lengths,
+        values_right.shape[0],
+    )
+    return left_safe.index_select(0, left_idx) + right_safe.index_select(0, right_idx)
