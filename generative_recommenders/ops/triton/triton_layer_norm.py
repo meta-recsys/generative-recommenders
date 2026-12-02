@@ -18,6 +18,7 @@
 
 
 import functools
+import os
 from typing import List, Optional, Tuple
 
 import torch
@@ -668,7 +669,13 @@ def triton_weighted_layer_norm_fwd(
     if D > BLOCK_D:
         raise RuntimeError("This layer norm doesn't support feature dim >= 64KB.")
 
-    if N == 0:
+    # Opt-in AOTI row counts can be unbacked SymInts; Triton handles empty grids.
+    skip_empty_check = False
+    if not torch.jit.is_scripting() and torch.compiler.is_compiling():
+        skip_empty_check = (
+            os.environ.get("TRITON_JAGGED_ALLOW_EMPTY_UNDER_COMPILE") == "1"
+        )
+    if not skip_empty_check and N == 0:
         return y, out_mean, out_rstd
 
     # pyre-ignore[28]
