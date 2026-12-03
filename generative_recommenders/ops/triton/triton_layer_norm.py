@@ -35,6 +35,7 @@ from generative_recommenders.common import (
     triton_autotune,
 )
 from generative_recommenders.ops.utils import (
+    get_num_sms,
     is_sm100_plus,
     is_sm90,
     maybe_register_custom_op,
@@ -132,32 +133,16 @@ def _layer_norm_fwd(
     block_id = tl.program_id(0)
     start_row = block_id * BLOCK_N
 
-    X_block_ptr = tl.make_block_ptr(
-        base=X,
-        shape=(N, D),
-        strides=(stride_x, 1),
-        offsets=(start_row, 0),
-        block_shape=(BLOCK_N, BLOCK_D),
-        order=(1, 0),
-    )
-
-    Y_block_ptr = tl.make_block_ptr(
-        base=Y,
-        shape=(N, D),
-        strides=(stride_y, 1),
-        offsets=(start_row, 0),
-        block_shape=(BLOCK_N, BLOCK_D),
-        order=(1, 0),
-    )
-
-    x_block = tl.load(X_block_ptr, boundary_check=(0, 1), padding_option="zero").to(
-        tl.float32
-    )
-
     cols = tl.arange(0, BLOCK_D)
     col_mask = cols < D
     rows = start_row + tl.arange(0, BLOCK_N)
     row_mask = rows < N
+    mask_2d = row_mask[:, None] & col_mask[None, :]
+    rows_i64 = rows.to(tl.int64)
+
+    x_block = tl.load(
+        X + rows_i64[:, None] * stride_x + cols[None, :], mask=mask_2d, other=0.0
+    ).to(tl.float32)
 
     if COMPUTE_MEAN_AND_RSTD:
         mean = tl.sum(x_block, axis=1) / D
@@ -169,7 +154,7 @@ def _layer_norm_fwd(
         mean = tl.expand_dims(mean, 1)
 
     x_mean = x_block - mean
-    x_mean = tl.where(row_mask[:, None] & col_mask[None, :], x_mean, 0.0)
+    x_mean = tl.where(mask_2d, x_mean, 0.0)
 
     if COMPUTE_MEAN_AND_RSTD:
         _var = x_mean * x_mean
@@ -183,7 +168,11 @@ def _layer_norm_fwd(
     rstd = tl.expand_dims(rstd, 1)
     y = x_mean * rstd
 
-    tl.store(Y_block_ptr, y.to(Y.dtype.element_ty), boundary_check=(0, 1))
+    tl.store(
+        Y + rows_i64[:, None] * stride_y + cols[None, :],
+        y.to(Y.dtype.element_ty),
+        mask=mask_2d,
+    )
 
 
 # Read once at import: each autotuner below is built with or without its prune.
@@ -266,31 +255,14 @@ def _weighted_layer_norm_fwd(
     w = tl.load(W + cols, mask=col_mask, other=0.0).to(tl.float32)
     b = tl.load(B + cols, mask=col_mask, other=0.0).to(tl.float32)
 
-    # Create block pointers for X and Y
-    X_block_ptr = tl.make_block_ptr(
-        base=X,
-        shape=(N, D),
-        strides=(stride_x, 1),
-        offsets=(start_row, 0),
-        block_shape=(BLOCK_N, BLOCK_D),
-        order=(1, 0),
-    )
-
-    Y_block_ptr = tl.make_block_ptr(
-        base=Y,
-        shape=(N, D),
-        strides=(stride_y, 1),
-        offsets=(start_row, 0),
-        block_shape=(BLOCK_N, BLOCK_D),
-        order=(1, 0),
-    )
-
-    x_block = tl.load(X_block_ptr, boundary_check=(0, 1), padding_option="zero").to(
-        tl.float32
-    )
-
     rows = start_row + tl.arange(0, BLOCK_N)
     row_mask = rows < N
+    mask_2d = row_mask[:, None] & col_mask[None, :]
+    rows_i64 = rows.to(tl.int64)
+
+    x_block = tl.load(
+        X + rows_i64[:, None] * stride_x + cols[None, :], mask=mask_2d, other=0.0
+    ).to(tl.float32)
 
     if COMPUTE_MEAN_AND_RSTD:
         mean = tl.sum(x_block, axis=1) / D
@@ -302,7 +274,7 @@ def _weighted_layer_norm_fwd(
         mean = tl.expand_dims(mean, 1)
 
     x_mean = x_block - mean
-    x_mean = tl.where(row_mask[:, None] & col_mask[None, :], x_mean, 0.0)
+    x_mean = tl.where(mask_2d, x_mean, 0.0)
 
     if COMPUTE_MEAN_AND_RSTD:
         _var = x_mean * x_mean
@@ -320,7 +292,11 @@ def _weighted_layer_norm_fwd(
     if IS_SWISH:
         y = tl.sigmoid(y) * x_block
 
-    tl.store(Y_block_ptr, y.to(Y.dtype.element_ty), boundary_check=(0, 1))
+    tl.store(
+        Y + rows_i64[:, None] * stride_y + cols[None, :],
+        y.to(Y.dtype.element_ty),
+        mask=mask_2d,
+    )
 
 
 @triton.jit
@@ -409,44 +385,21 @@ def _weighted_layer_norm_bwd_dx(
         current_block = start_block + idx * tile_num
         start_row = current_block * BLOCK_N
 
-        X_block_ptr = tl.make_block_ptr(
-            base=X,
-            shape=(N, D),
-            strides=(stride_x, 1),
-            offsets=(start_row, 0),
-            block_shape=(BLOCK_N, BLOCK_D),
-            order=(1, 0),
-        )
-
-        DX_block_ptr = tl.make_block_ptr(
-            base=DX,
-            shape=(N, D),
-            strides=(stride_dx, 1),
-            offsets=(start_row, 0),
-            block_shape=(BLOCK_N, BLOCK_D),
-            order=(1, 0),
-        )
-
-        DY_block_ptr = tl.make_block_ptr(
-            base=DY,
-            shape=(N, D),
-            strides=(stride_dy, 1),
-            offsets=(start_row, 0),
-            block_shape=(BLOCK_N, BLOCK_D),
-            order=(1, 0),
-        )
+        rows = start_row + tl.arange(0, BLOCK_N)
+        row_mask = rows < N
+        mask_2d = row_mask[:, None] & col_mask[None, :]
+        rows_i64 = rows.to(tl.int64)
+        DX_ptrs = DX + rows_i64[:, None] * stride_dx + cols[None, :]
 
         # Load data blocks
-        x_block = tl.load(X_block_ptr, boundary_check=(0, 1), padding_option="zero").to(
-            tl.float32
-        )
+        x_block = tl.load(
+            X + rows_i64[:, None] * stride_x + cols[None, :], mask=mask_2d, other=0.0
+        ).to(tl.float32)
         dy_block = tl.load(
-            DY_block_ptr, boundary_check=(0, 1), padding_option="zero"
+            DY + rows_i64[:, None] * stride_dy + cols[None, :], mask=mask_2d, other=0.0
         ).to(tl.float32)
 
         # Load mean and rstd for all rows in this block
-        rows = start_row + tl.arange(0, BLOCK_N)
-        row_mask = rows < N
         mean = tl.load(Mean + rows, row_mask, other=0.0)
         rstd = tl.load(Rstd + rows, row_mask, other=0.0)
 
@@ -480,7 +433,7 @@ def _weighted_layer_norm_bwd_dx(
 
             dx = dy_block * sigmoid_layer_norm + dx
             # Write dx
-            tl.store(DX_block_ptr, dx.to(DX.dtype.element_ty), boundary_check=(0, 1))
+            tl.store(DX_ptrs, dx.to(DX.dtype.element_ty), mask=mask_2d)
             partial_dw = tl.sum(dy_block * x_block * xhat * sigmoid_deriv, axis=0)
             partial_db = tl.sum(dy_block * x_block * sigmoid_deriv, axis=0)
         else:
@@ -490,7 +443,7 @@ def _weighted_layer_norm_bwd_dx(
             c2 = tl.expand_dims(c2, 1)
             dx = (wdy - (xhat * c1 + c2)) * rstd
             # Write dx
-            tl.store(DX_block_ptr, dx.to(DX.dtype.element_ty), boundary_check=(0, 1))
+            tl.store(DX_ptrs, dx.to(DX.dtype.element_ty), mask=mask_2d)
             partial_dw = tl.sum(dy_block * xhat, axis=0)
             partial_db = tl.sum(dy_block, axis=0)
 
@@ -858,7 +811,7 @@ def _triton_weighted_layer_norm_bwd_impl(
     if learnable:
         N, D = x.shape
         dx = torch.empty_like(x)
-        sms = torch.cuda.get_device_properties(x.device).multi_processor_count
+        sms = get_num_sms(x.device)
         tile_num = max(1, min(sms * 8, N // 4))
         _dweight = torch.empty((tile_num, D), dtype=torch.float32, device=x.device)
         _dbias = torch.empty((tile_num, D), dtype=torch.float32, device=x.device)
@@ -1251,34 +1204,17 @@ def _weighted_rms_norm_fwd(
     col_mask = cols < D
     w = tl.load(W + cols, mask=col_mask, other=0.0).to(tl.float32)
 
-    # Create block pointers for X and Y
-    X_block_ptr = tl.make_block_ptr(
-        base=X,
-        shape=(N, D),
-        strides=(stride_x, 1),
-        offsets=(start_row, 0),
-        block_shape=(BLOCK_N, BLOCK_D),
-        order=(1, 0),
-    )
-
-    Y_block_ptr = tl.make_block_ptr(
-        base=Y,
-        shape=(N, D),
-        strides=(stride_y, 1),
-        offsets=(start_row, 0),
-        block_shape=(BLOCK_N, BLOCK_D),
-        order=(1, 0),
-    )
-
-    x_block = tl.load(X_block_ptr, boundary_check=(0, 1), padding_option="zero").to(
-        tl.float32
-    )
-
     rows = start_row + tl.arange(0, BLOCK_N)
     row_mask = rows < N
+    mask_2d = row_mask[:, None] & col_mask[None, :]
+    rows_i64 = rows.to(tl.int64)
+
+    x_block = tl.load(
+        X + rows_i64[:, None] * stride_x + cols[None, :], mask=mask_2d, other=0.0
+    ).to(tl.float32)
 
     # Compute variance (RMS norm uses x directly, not x - mean)
-    x_masked = tl.where(row_mask[:, None] & col_mask[None, :], x_block, 0.0)
+    x_masked = tl.where(mask_2d, x_block, 0.0)
     _var = x_masked * x_masked
     var = tl.sum(_var, axis=1) / D
     rstd = 1 / tl.sqrt(var + eps)
@@ -1290,10 +1226,16 @@ def _weighted_rms_norm_fwd(
     y = y * w[None, :]
 
     if SILU:
+        # Cap the exponent so 1 + exp(.) stays below 2**126, the bound past
+        # which fast_dividef is inaccurate and can return NaN.
         # pyre-ignore[16]: Module `triton.language.math` has no attribute `fast_dividef`
-        y = fast_dividef(y, 1.0 + tl.exp(-y))
+        y = fast_dividef(y, 1.0 + tl.exp(tl.minimum(-y, 87.0)))
 
-    tl.store(Y_block_ptr, y.to(Y.dtype.element_ty), boundary_check=(0, 1))
+    tl.store(
+        Y + rows_i64[:, None] * stride_y + cols[None, :],
+        y.to(Y.dtype.element_ty),
+        mask=mask_2d,
+    )
 
 
 @triton.jit
@@ -1399,44 +1341,20 @@ def _weighted_rms_norm_bwd(
         current_block = start_block + idx * tile_num
         start_row = current_block * BLOCK_N
 
-        X_block_ptr = tl.make_block_ptr(
-            base=X,
-            shape=(N, D),
-            strides=(stride_x, 1),
-            offsets=(start_row, 0),
-            block_shape=(BLOCK_N, BLOCK_D),
-            order=(1, 0),
-        )
-
-        DX_block_ptr = tl.make_block_ptr(
-            base=DX,
-            shape=(N, D),
-            strides=(stride_dx, 1),
-            offsets=(start_row, 0),
-            block_shape=(BLOCK_N, BLOCK_D),
-            order=(1, 0),
-        )
-
-        DY_block_ptr = tl.make_block_ptr(
-            base=DY,
-            shape=(N, D),
-            strides=(stride_dy, 1),
-            offsets=(start_row, 0),
-            block_shape=(BLOCK_N, BLOCK_D),
-            order=(1, 0),
-        )
+        rows = start_row + tl.arange(0, BLOCK_N)
+        row_mask = rows < N
+        mask_2d = row_mask[:, None] & col_mask[None, :]
+        rows_i64 = rows.to(tl.int64)
 
         # Load data blocks
-        x_block = tl.load(X_block_ptr, boundary_check=(0, 1), padding_option="zero").to(
-            tl.float32
-        )
+        x_block = tl.load(
+            X + rows_i64[:, None] * stride_x + cols[None, :], mask=mask_2d, other=0.0
+        ).to(tl.float32)
         dy_block = tl.load(
-            DY_block_ptr, boundary_check=(0, 1), padding_option="zero"
+            DY + rows_i64[:, None] * stride_dy + cols[None, :], mask=mask_2d, other=0.0
         ).to(tl.float32)
 
         # Load rstd for all rows in this block
-        rows = start_row + tl.arange(0, BLOCK_N)
-        row_mask = rows < N
         rstd = tl.load(Rstd + rows, row_mask, other=0.0)
 
         # Expand dimensions for broadcasting
@@ -1448,8 +1366,10 @@ def _weighted_rms_norm_bwd(
         # Apply SILU backward if enabled
         if SILU:
             y_before_silu = xhat * w[None, :]
+            # Cap the exponent so 1 + exp(.) stays below 2**126, the bound past
+            # which fast_dividef is inaccurate and can return NaN.
             # pyre-fixme[16]
-            sig_y = fast_dividef(1.0, 1.0 + tl.exp(-y_before_silu))
+            sig_y = fast_dividef(1.0, 1.0 + tl.exp(tl.minimum(-y_before_silu, 87.0)))
             # SILU derivative: sigmoid(y) + y * sigmoid(y) * (1 - sigmoid(y))
             dy_block = dy_block * (sig_y + y_before_silu * sig_y * (1.0 - sig_y))
 
@@ -1460,7 +1380,11 @@ def _weighted_rms_norm_bwd(
         dx = (wdy - (xhat * c1)) * rstd
 
         # Write dx
-        tl.store(DX_block_ptr, dx.to(DX.dtype.element_ty), boundary_check=(0, 1))
+        tl.store(
+            DX + rows_i64[:, None] * stride_dx + cols[None, :],
+            dx.to(DX.dtype.element_ty),
+            mask=mask_2d,
+        )
 
         # Accumulate partial sums for dw
         # Compute dw for all rows, then sum locally before storing per pid
@@ -1601,7 +1525,7 @@ def triton_weighted_rms_norm_bwd(
         dweight.zero_()
         return dx, dweight
 
-    sms = torch.cuda.get_device_properties(x.device).multi_processor_count
+    sms = get_num_sms(x.device)
     tile_num = max(1, min(sms * 8, N // 4, 1024))
     _dweight = torch.empty((tile_num, D), dtype=torch.float32, device=x.device)
 
@@ -1774,7 +1698,7 @@ def triton_swish_layer_norm_bwd(
     """Returns ``(dx, dweight, dbias)``."""
     N, D = x.shape
     dx = torch.empty_like(x)
-    sms = torch.cuda.get_device_properties(x.device).multi_processor_count
+    sms = get_num_sms(x.device)
     tile_num = max(1, min(sms * 8, N // 4))
     _dweight = torch.empty((tile_num, D), dtype=torch.float32, device=x.device)
     _dbias = torch.empty((tile_num, D), dtype=torch.float32, device=x.device)
@@ -1906,7 +1830,7 @@ class SwishLayerNormFunction(torch.autograd.Function):
         dy = dy if dy.stride(-1) == 1 else dy.contiguous()
         N, D = x.shape
         dx = torch.empty_like(x)
-        sms = torch.cuda.get_device_properties(x.device).multi_processor_count
+        sms = get_num_sms(x.device)
         tile_num = max(1, min(sms * 8, N // 4))
         _dweight = torch.empty((tile_num, D), dtype=torch.float32, device=x.device)
         _dbias = torch.empty((tile_num, D), dtype=torch.float32, device=x.device)
