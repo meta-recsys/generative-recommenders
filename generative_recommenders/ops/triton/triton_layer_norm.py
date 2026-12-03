@@ -18,8 +18,10 @@
 
 
 import functools
+import logging
 import os
-from typing import List, Optional, Tuple
+import re
+from typing import List, Optional, Set, Tuple
 
 import torch
 
@@ -52,6 +54,8 @@ except ImportError:
         # pyre-ignore: Undefined import [21]
         # @manual=//triton:triton
         from triton.language.math import fast_dividef, rsqrt as libdevice_rsqrt
+
+logger: logging.Logger = logging.getLogger(__name__)
 
 
 def _get_layer_norm_fwd_configs() -> List[triton.Config]:
@@ -182,9 +186,56 @@ def _layer_norm_fwd(
     tl.store(Y_block_ptr, y.to(Y.dtype.element_ty), boundary_check=(0, 1))
 
 
+# Read once at import: each autotuner below is built with or without its prune.
+_HIP_FWD_PRUNE: bool = (
+    torch.version.hip is not None and os.environ.get("UFM_LN_FWD_HIP_PRUNE", "0") == "1"
+)
+_HIP_BWD_DX_PRUNE: bool = (
+    torch.version.hip is not None
+    and os.environ.get("UFM_LN_BWD_DX_HIP_PRUNE", "0") == "1"
+)
+
+
+def _hip_lane_elems(config: triton.Config, block_d: int) -> int:
+    return config.kwargs["BLOCK_N"] * block_d // (64 * config.num_warps)
+
+
+def _prune_hip_configs(
+    configs: List[triton.Config], block_d: int, lane_budget: int
+) -> List[triton.Config]:
+    # A [BLOCK_N, BLOCK_D] tile of more than lane_budget fp32 values per wave64 lane
+    # (half that at 8 warps, which halves the VGPRs per wave) spills, and the first
+    # launch of a spilling config needs device-wide scratch from outside the caching
+    # allocator. If no config fits, keep the smallest tile, then the fewest warps.
+    kept = [
+        config
+        for config in configs
+        if _hip_lane_elems(config, block_d)
+        <= (lane_budget // 2 if config.num_warps >= 8 else lane_budget)
+    ]
+    return kept or [
+        min(configs, key=lambda c: (_hip_lane_elems(c, block_d), c.num_warps))
+    ]
+
+
+def _prune_hip_fwd_configs(configs, named_args, **kwargs) -> List[triton.Config]:
+    block_d = kwargs.get("BLOCK_D", named_args.get("BLOCK_D", 0))
+    is_swish = kwargs.get("IS_SWISH", named_args.get("IS_SWISH", False))
+    return _prune_hip_configs(configs, block_d, 64 if is_swish else 128)
+
+
+def _prune_hip_bwd_dx_configs(configs, named_args, **kwargs) -> List[triton.Config]:
+    block_d = kwargs.get("BLOCK_D", named_args.get("BLOCK_D", 0))
+    is_swish = kwargs.get("IS_SWISH", named_args.get("IS_SWISH", False))
+    return _prune_hip_configs(configs, block_d, 32 if is_swish else 64)
+
+
 @triton_autotune(
     configs=_get_layer_norm_fwd_configs(),
-    key=["BLOCK_D"],
+    key=["BLOCK_D", "IS_SWISH"] if _HIP_FWD_PRUNE else ["BLOCK_D"],
+    prune_configs_by=(
+        {"early_config_prune": _prune_hip_fwd_configs} if _HIP_FWD_PRUNE else None
+    ),
 )
 @triton.jit
 def _weighted_layer_norm_fwd(
@@ -312,7 +363,10 @@ def _layer_norm_bwd_dx(
 
 @triton_autotune(
     configs=_get_layer_norm_fwd_configs(),
-    key=["BLOCK_D"],
+    key=["BLOCK_D", "IS_SWISH"] if _HIP_BWD_DX_PRUNE else ["BLOCK_D"],
+    prune_configs_by=(
+        {"early_config_prune": _prune_hip_bwd_dx_configs} if _HIP_BWD_DX_PRUNE else None
+    ),
 )
 @triton.jit
 def _weighted_layer_norm_bwd_dx(
@@ -734,6 +788,58 @@ def _(
     return y, out_mean, out_rstd
 
 
+_HIP_BWD_DX_LOGGED: Set[Tuple[object, ...]] = set()
+
+
+def _hip_config_names(configs: List[triton.Config]) -> str:
+    return ",".join(f"{c.kwargs['BLOCK_N']}x{c.num_warps}" for c in configs)
+
+
+def _hip_bwd_dx_first(event: str, block_d: int, tensors) -> Optional[str]:
+    """The dtypes of this autotune key the first time `event` is logged for it."""
+    key = (event, block_d, *(t.dtype for t in tensors))
+    if key in _HIP_BWD_DX_LOGGED:
+        return None
+    _HIP_BWD_DX_LOGGED.add(key)
+    return ",".join(str(t.dtype).removeprefix("torch.") for t in tensors)
+
+
+def _log_hip_bwd_dx_candidates(block_d: int, *tensors: torch.Tensor) -> None:
+    dtypes = _hip_bwd_dx_first("candidates", block_d, tensors)
+    if dtypes is None:
+        return
+    configs = _weighted_layer_norm_bwd_dx.configs
+    kept = _prune_hip_bwd_dx_configs(configs, {}, BLOCK_D=block_d, IS_SWISH=False)
+    logger.info(
+        "[UFM_LN_BWD_DX_HIP_PRUNE] candidates BLOCK_D=%d dtypes=%s kept=%s dropped=%s",
+        block_d,
+        dtypes,
+        _hip_config_names(kept),
+        _hip_config_names([c for c in configs if c not in kept]),
+    )
+
+
+def _log_hip_bwd_dx_winner(block_d: int, kernel, *tensors: torch.Tensor) -> None:
+    """The autotune winner and the per-lane private segment of its code object."""
+    dtypes = _hip_bwd_dx_first("winner", block_d, tensors)
+    if dtypes is None:
+        return
+    asm = getattr(kernel, "asm", None)
+    amdgcn = asm.get("amdgcn", "") if isinstance(asm, dict) else ""
+    priv = re.findall(r"\.private_segment_fixed_size:\s*(\d+)", amdgcn)
+    spill = re.findall(r"\.vgpr_spill_count:\s*(\d+)", amdgcn)
+    best = _weighted_layer_norm_bwd_dx.best_config
+    logger.info(
+        "[UFM_LN_BWD_DX_HIP_PRUNE] winner BLOCK_D=%d dtypes=%s config=%s "
+        "private_segment=%s vgpr_spill=%s",
+        block_d,
+        dtypes,
+        _hip_config_names([best]) if isinstance(best, triton.Config) else "na",
+        max(map(int, priv)) if priv else "na",
+        max(map(int, spill)) if spill else "na",
+    )
+
+
 @maybe_register_custom_op(
     "generative_recommenders::triton_weighted_layer_norm_bwd", mutates_args=()
 )
@@ -762,8 +868,10 @@ def _triton_weighted_layer_norm_bwd_impl(
             dweight.zero_()
             dbias.zero_()
             return dx, dweight, dbias
+        if _HIP_BWD_DX_PRUNE:
+            _log_hip_bwd_dx_candidates(BLOCK_D, dy, x, weight, bias)
         # pyre-ignore[28]
-        _weighted_layer_norm_bwd_dx[(tile_num,)](
+        kernel = _weighted_layer_norm_bwd_dx[(tile_num,)](
             dx,
             dy,
             _dweight,
@@ -782,6 +890,8 @@ def _triton_weighted_layer_norm_bwd_impl(
             N=N,
             BLOCK_D=BLOCK_D,
         )
+        if _HIP_BWD_DX_PRUNE:
+            _log_hip_bwd_dx_winner(BLOCK_D, kernel, dy, x, weight, bias)
 
         def grid(META):
             return (triton.cdiv(D, META["BLOCK_D"]),)
