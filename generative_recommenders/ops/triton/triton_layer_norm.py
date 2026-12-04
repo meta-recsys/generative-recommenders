@@ -18,10 +18,8 @@
 
 
 import functools
-import logging
 import os
-import re
-from typing import Any, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import torch
 
@@ -54,8 +52,6 @@ except ImportError:
         # pyre-ignore: Undefined import [21]
         # @manual=//triton:triton
         from triton.language.math import fast_dividef, rsqrt as libdevice_rsqrt
-
-logger: logging.Logger = logging.getLogger(__name__)
 
 
 def _get_layer_norm_fwd_configs() -> List[triton.Config]:
@@ -188,11 +184,10 @@ def _layer_norm_fwd(
 
 # Read once at import: each autotuner below is built with or without its prune.
 _HIP_FWD_PRUNE: bool = (
-    torch.version.hip is not None and os.environ.get("UFM_LN_FWD_HIP_PRUNE", "0") == "1"
+    torch.version.hip is not None and os.environ.get("LN_FWD_HIP_PRUNE", "0") == "1"
 )
 _HIP_BWD_DX_PRUNE: bool = (
-    torch.version.hip is not None
-    and os.environ.get("UFM_LN_BWD_DX_HIP_PRUNE", "0") == "1"
+    torch.version.hip is not None and os.environ.get("LN_BWD_DX_HIP_PRUNE", "0") == "1"
 )
 
 
@@ -224,10 +219,22 @@ def _prune_hip_fwd_configs(configs, named_args, **kwargs) -> List[triton.Config]
     return _prune_hip_configs(configs, block_d, 64 if is_swish else 128)
 
 
-def _prune_hip_bwd_dx_configs(configs, named_args, **kwargs) -> List[triton.Config]:
-    block_d = kwargs.get("BLOCK_D", named_args.get("BLOCK_D", 0))
-    is_swish = kwargs.get("IS_SWISH", named_args.get("IS_SWISH", False))
-    return _prune_hip_configs(configs, block_d, 32 if is_swish else 64)
+def _hip_bwd_dx_prune_configs_by(
+    enabled: bool,
+) -> Optional[Dict[str, Callable[..., List[triton.Config]]]]:
+    if not enabled:
+        return None
+
+    # Keep this callback nested: PostFuser rejects top-level closure functions with
+    # **kwargs, while Triton calls the prune with (configs, named_args, **kwargs).
+    def early_config_prune(
+        configs: List[triton.Config], named_args: Dict[str, Any], **kwargs: Any
+    ) -> List[triton.Config]:
+        block_d = kwargs.get("BLOCK_D", named_args.get("BLOCK_D", 0))
+        is_swish = kwargs.get("IS_SWISH", named_args.get("IS_SWISH", False))
+        return _prune_hip_configs(configs, block_d, 32 if is_swish else 64)
+
+    return {"early_config_prune": early_config_prune}
 
 
 @triton_autotune(
@@ -363,7 +370,8 @@ def _layer_norm_bwd_dx(
 
 @triton_autotune(
     configs=_get_layer_norm_fwd_configs(),
-    key=["BLOCK_D"],
+    key=["BLOCK_D", "IS_SWISH"] if _HIP_BWD_DX_PRUNE else ["BLOCK_D"],
+    prune_configs_by=_hip_bwd_dx_prune_configs_by(_HIP_BWD_DX_PRUNE),
 )
 @triton.jit
 def _weighted_layer_norm_bwd_dx(
@@ -783,78 +791,6 @@ def _(
     out_mean = torch.empty((N,), dtype=torch.float32, device=x.device)
     out_rstd = torch.empty((N,), dtype=torch.float32, device=x.device)
     return y, out_mean, out_rstd
-
-
-_HIP_BWD_DX_LOGGED: Set[Tuple[object, ...]] = set()
-
-
-def _hip_config_names(configs: List[triton.Config]) -> str:
-    return ",".join(f"{c.kwargs['BLOCK_N']}x{c.num_warps}" for c in configs)
-
-
-def _hip_bwd_dx_first(event: str, block_d: int, tensors) -> Optional[str]:
-    """The dtypes of this autotune key the first time `event` is logged for it."""
-    key = (event, block_d, *(t.dtype for t in tensors))
-    if key in _HIP_BWD_DX_LOGGED:
-        return None
-    _HIP_BWD_DX_LOGGED.add(key)
-    return ",".join(str(t.dtype).removeprefix("torch.") for t in tensors)
-
-
-def _log_hip_bwd_dx_candidates(block_d: int, *tensors: torch.Tensor) -> None:
-    dtypes = _hip_bwd_dx_first("candidates", block_d, tensors)
-    if dtypes is None:
-        return
-    configs = _weighted_layer_norm_bwd_dx.configs
-    kept = _prune_hip_bwd_dx_configs(configs, {}, BLOCK_D=block_d, IS_SWISH=False)
-    logger.info(
-        "[UFM_LN_BWD_DX_HIP_PRUNE] candidates BLOCK_D=%d dtypes=%s kept=%s dropped=%s",
-        block_d,
-        dtypes,
-        _hip_config_names(kept),
-        _hip_config_names([c for c in configs if c not in kept]),
-    )
-
-
-def _log_hip_bwd_dx_winner(block_d: int, kernel, *tensors: torch.Tensor) -> None:
-    """The autotune winner and the per-lane private segment of its code object."""
-    dtypes = _hip_bwd_dx_first("winner", block_d, tensors)
-    if dtypes is None:
-        return
-    asm = getattr(kernel, "asm", None)
-    amdgcn = asm.get("amdgcn", "") if isinstance(asm, dict) else ""
-    priv = re.findall(r"\.private_segment_fixed_size:\s*(\d+)", amdgcn)
-    spill = re.findall(r"\.vgpr_spill_count:\s*(\d+)", amdgcn)
-    best = _weighted_layer_norm_bwd_dx.best_config
-    logger.info(
-        "[UFM_LN_BWD_DX_HIP_PRUNE] winner BLOCK_D=%d dtypes=%s config=%s "
-        "private_segment=%s vgpr_spill=%s",
-        block_d,
-        dtypes,
-        _hip_config_names([best]) if isinstance(best, triton.Config) else "na",
-        max(map(int, priv)) if priv else "na",
-        max(map(int, spill)) if spill else "na",
-    )
-
-
-# PostFuser hashes _weighted_layer_norm_bwd_dx with its decorators and the launcher
-# below against its qualified-kernel ledger, so the HIP prune and its logs attach to
-# the autotuner here instead. Autotuner reads keys and early_config_prune at launch.
-if _HIP_BWD_DX_PRUNE:
-    _weighted_layer_norm_bwd_dx.keys = ["BLOCK_D", "IS_SWISH"]
-    _weighted_layer_norm_bwd_dx.early_config_prune = _prune_hip_bwd_dx_configs
-    _bwd_dx_run = _weighted_layer_norm_bwd_dx.run
-
-    def _logged_bwd_dx_run(*args: Any, **kwargs: Any) -> Any:
-        named = {**dict(zip(_weighted_layer_norm_bwd_dx.arg_names, args)), **kwargs}
-        block_d = named["BLOCK_D"]
-        tensors = [named[name] for name in ("DY", "X", "W", "B")]
-        _log_hip_bwd_dx_candidates(block_d, *tensors)
-        kernel = _bwd_dx_run(*args, **kwargs)
-        _log_hip_bwd_dx_winner(block_d, kernel, *tensors)
-        return kernel
-
-    _weighted_layer_norm_bwd_dx.run = _logged_bwd_dx_run
 
 
 @maybe_register_custom_op(
