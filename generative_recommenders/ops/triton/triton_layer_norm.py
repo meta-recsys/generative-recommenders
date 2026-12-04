@@ -21,7 +21,7 @@ import functools
 import logging
 import os
 import re
-from typing import List, Optional, Set, Tuple
+from typing import Any, List, Optional, Set, Tuple
 
 import torch
 
@@ -363,10 +363,7 @@ def _layer_norm_bwd_dx(
 
 @triton_autotune(
     configs=_get_layer_norm_fwd_configs(),
-    key=["BLOCK_D", "IS_SWISH"] if _HIP_BWD_DX_PRUNE else ["BLOCK_D"],
-    prune_configs_by=(
-        {"early_config_prune": _prune_hip_bwd_dx_configs} if _HIP_BWD_DX_PRUNE else None
-    ),
+    key=["BLOCK_D"],
 )
 @triton.jit
 def _weighted_layer_norm_bwd_dx(
@@ -840,6 +837,26 @@ def _log_hip_bwd_dx_winner(block_d: int, kernel, *tensors: torch.Tensor) -> None
     )
 
 
+# PostFuser hashes _weighted_layer_norm_bwd_dx with its decorators and the launcher
+# below against its qualified-kernel ledger, so the HIP prune and its logs attach to
+# the autotuner here instead. Autotuner reads keys and early_config_prune at launch.
+if _HIP_BWD_DX_PRUNE:
+    _weighted_layer_norm_bwd_dx.keys = ["BLOCK_D", "IS_SWISH"]
+    _weighted_layer_norm_bwd_dx.early_config_prune = _prune_hip_bwd_dx_configs
+    _bwd_dx_run = _weighted_layer_norm_bwd_dx.run
+
+    def _logged_bwd_dx_run(*args: Any, **kwargs: Any) -> Any:
+        named = {**dict(zip(_weighted_layer_norm_bwd_dx.arg_names, args)), **kwargs}
+        block_d = named["BLOCK_D"]
+        tensors = [named[name] for name in ("DY", "X", "W", "B")]
+        _log_hip_bwd_dx_candidates(block_d, *tensors)
+        kernel = _bwd_dx_run(*args, **kwargs)
+        _log_hip_bwd_dx_winner(block_d, kernel, *tensors)
+        return kernel
+
+    _weighted_layer_norm_bwd_dx.run = _logged_bwd_dx_run
+
+
 @maybe_register_custom_op(
     "generative_recommenders::triton_weighted_layer_norm_bwd", mutates_args=()
 )
@@ -868,10 +885,8 @@ def _triton_weighted_layer_norm_bwd_impl(
             dweight.zero_()
             dbias.zero_()
             return dx, dweight, dbias
-        if _HIP_BWD_DX_PRUNE:
-            _log_hip_bwd_dx_candidates(BLOCK_D, dy, x, weight, bias)
         # pyre-ignore[28]
-        kernel = _weighted_layer_norm_bwd_dx[(tile_num,)](
+        _weighted_layer_norm_bwd_dx[(tile_num,)](
             dx,
             dy,
             _dweight,
@@ -890,8 +905,6 @@ def _triton_weighted_layer_norm_bwd_impl(
             N=N,
             BLOCK_D=BLOCK_D,
         )
-        if _HIP_BWD_DX_PRUNE:
-            _log_hip_bwd_dx_winner(BLOCK_D, kernel, dy, x, weight, bias)
 
         def grid(META):
             return (triton.cdiv(D, META["BLOCK_D"]),)
