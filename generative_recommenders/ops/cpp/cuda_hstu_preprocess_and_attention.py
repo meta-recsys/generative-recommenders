@@ -95,6 +95,7 @@ def _fill_duvqk_impl(
     num_heads: int,
     attn_dim: int,
     hidden_dim: int,
+    sm_margin: int,
 ) -> None:
     """Writes du (if _du is given), dv, dq and dk into their column slices of
     duvqk. Eager calls it directly; under torch.compile it runs as the custom op
@@ -143,7 +144,7 @@ def _fill_duvqk_impl(
             contextual_seq_len,
             sort_by_length,
             False,  # deterministic
-            0,  # sm_margin
+            sm_margin,
             max_seq_len,  # max_q_len,
             None,  # seq_offsets_q,
             None,  # max_seq_len_tensor,
@@ -176,7 +177,7 @@ def _fill_duvqk_impl(
             contextual_seq_len,
             sort_by_length,
             False,  # deterministic
-            0,  # sm_margin
+            sm_margin,
             0,  # max_q_len,
             None,  # seq_offsets_q,
             num_softmax_heads,  # num_softmax_heads,
@@ -326,6 +327,7 @@ class _HSTUPreprocessAndAttentionFunction(torch.autograd.Function):
         q_norm_weight: Optional[torch.Tensor] = None,
         k_norm_weight: Optional[torch.Tensor] = None,
         qk_norm_eps: float = 1e-6,
+        sm_margin: int = 0,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         max_attn_len = max_attn_len or 0
         full_attn_size = full_attn_size or 0
@@ -512,7 +514,7 @@ class _HSTUPreprocessAndAttentionFunction(torch.autograd.Function):
                 None,  # q_descale
                 None,  # k_descale
                 None,  # v_descale
-                0,  # sm_margin
+                sm_margin,
                 max_seq_len,  # max_q_len,
                 None,  # seq_offsets_q,
                 None,  # max_seq_len_tensor,
@@ -539,7 +541,7 @@ class _HSTUPreprocessAndAttentionFunction(torch.autograd.Function):
                 None,  # q_descale
                 None,  # k_descale
                 None,  # v_descale
-                0,  # sm_margin
+                sm_margin,
                 0,  # max_q_len,
                 None,  # seq_offsets_q,
                 num_softmax_heads,  # num_softmax_heads,
@@ -616,6 +618,7 @@ class _HSTUPreprocessAndAttentionFunction(torch.autograd.Function):
         ctx.optimize_compiled_backward = optimize_compiled_backward
         ctx.qk_norm = q_norm_weight is not None
         ctx.qk_norm_eps = qk_norm_eps
+        ctx.sm_margin = sm_margin
         # pyrefly: ignore [bad-return]
         return u, out
 
@@ -659,6 +662,7 @@ class _HSTUPreprocessAndAttentionFunction(torch.autograd.Function):
         Optional[torch.Tensor],  # d_q_norm_weight
         Optional[torch.Tensor],  # d_k_norm_weight
         None,  # qk_norm_eps
+        None,  # sm_margin
     ]:
         saved_tensors = ctx.saved_tensors
         x, norm_weight, norm_bias, x_mean, x_rstd, uvqk_weight, seq_offsets, out = (
@@ -961,6 +965,7 @@ class _HSTUPreprocessAndAttentionFunction(torch.autograd.Function):
             num_heads=ctx.num_heads,
             attn_dim=ctx.attn_dim,
             hidden_dim=ctx.hidden_dim,
+            sm_margin=ctx.sm_margin,
         )
         d_q_norm_weight: Optional[torch.Tensor] = None
         d_k_norm_weight: Optional[torch.Tensor] = None
@@ -1047,4 +1052,5 @@ class _HSTUPreprocessAndAttentionFunction(torch.autograd.Function):
             d_q_norm_weight,
             d_k_norm_weight,
             None,  # qk_norm_eps
+            None,  # sm_margin
         )
