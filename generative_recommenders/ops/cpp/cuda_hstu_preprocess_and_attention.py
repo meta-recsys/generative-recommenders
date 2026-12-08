@@ -16,7 +16,7 @@
 
 # pyre-strict
 
-from typing import Optional, Tuple
+from typing import NamedTuple, Optional, Tuple
 
 import torch
 from generative_recommenders.ops.triton.triton_addmm import (
@@ -256,6 +256,36 @@ def _uvqk_for_backward(
     return maybe_triton_addmm_fwd(x, w, y)
 
 
+class _HeadRMSNormInputs(NamedTuple):
+    flat_x: torch.Tensor
+    weight: torch.Tensor
+    rstd: torch.Tensor
+
+
+def _head_rms_norm(
+    x: torch.Tensor, weight: torch.Tensor, eps: float
+) -> Tuple[torch.Tensor, _HeadRMSNormInputs]:
+    """RMSNorm of x [L, H, D] over D with a [D] scale shared across heads,
+    into a new buffer. Also returns what the backward needs."""
+    flat_x = x.reshape(-1, x.size(-1))
+    y, rstd = triton_weighted_rms_norm_fwd(x=flat_x, weight=weight, eps=eps)
+    return y.view(x.shape), _HeadRMSNormInputs(flat_x, weight, rstd)
+
+
+def _head_rms_norm_bwd(
+    dy: torch.Tensor, inputs: _HeadRMSNormInputs, eps: float
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    dx, dweight = triton_weighted_rms_norm_bwd(
+        dy=dy.reshape(inputs.flat_x.shape),
+        x=inputs.flat_x,
+        weight=inputs.weight,
+        rstd=inputs.rstd,
+        eps=eps,
+        BLOCK_D=compute_BLOCK_D(inputs.flat_x),
+    )
+    return dx.view(dy.shape), dweight
+
+
 class _HSTUPreprocessAndAttentionFunction(torch.autograd.Function):
     @staticmethod
     # pyre-ignore [14]
@@ -293,6 +323,9 @@ class _HSTUPreprocessAndAttentionFunction(torch.autograd.Function):
         use_rms_norm: bool = False,
         fuse_u_grad_and_bias_grad: bool = False,
         optimize_compiled_backward: bool = False,
+        q_norm_weight: Optional[torch.Tensor] = None,
+        k_norm_weight: Optional[torch.Tensor] = None,
+        qk_norm_eps: float = 1e-6,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         max_attn_len = max_attn_len or 0
         full_attn_size = full_attn_size or 0
@@ -451,6 +484,17 @@ class _HSTUPreprocessAndAttentionFunction(torch.autograd.Function):
         q = q.view(-1, num_heads, attn_dim)
         k = k.view(-1, num_heads, attn_dim)
         v = v.view(-1, num_heads, hidden_dim)
+        if q_norm_weight is not None:
+            assert k_norm_weight is not None, (
+                "k_norm_weight must be provided when q_norm_weight is"
+            )
+            assert rotary_weights is None, (
+                "qk_norm is not supported with rotary_weights"
+            )
+            # The pre-norm q/k stay views into uvqk (or are recomputed with
+            # it), so the backward recomputes the norm from them.
+            q = _head_rms_norm(q, q_norm_weight, qk_norm_eps)[0]
+            k = _head_rms_norm(k, k_norm_weight, qk_norm_eps)[0]
         if is_sm100_plus():
             out, softmax_lse = torch.ops.bw_hstu.bw_hstu_mha_fwd(
                 max_seq_len,
@@ -532,6 +576,9 @@ class _HSTUPreprocessAndAttentionFunction(torch.autograd.Function):
             saved_tensors.append(rotary_weights[1])
             saved_tensors.append(rotary_weights[2])
             saved_tensors.append(rotary_weights[3])
+        if q_norm_weight is not None:
+            saved_tensors.append(q_norm_weight)
+            saved_tensors.append(k_norm_weight)
         ctx.save_for_backward(*saved_tensors)
         ctx.alpha = alpha
         ctx.invalid_attn_mask_type = invalid_attn_mask_type
@@ -567,6 +614,8 @@ class _HSTUPreprocessAndAttentionFunction(torch.autograd.Function):
             and x.is_cuda
         )
         ctx.optimize_compiled_backward = optimize_compiled_backward
+        ctx.qk_norm = q_norm_weight is not None
+        ctx.qk_norm_eps = qk_norm_eps
         # pyrefly: ignore [bad-return]
         return u, out
 
@@ -607,6 +656,9 @@ class _HSTUPreprocessAndAttentionFunction(torch.autograd.Function):
         None,  # use_rms_norm
         None,  # fuse_u_grad_and_bias_grad
         None,  # optimize_compiled_backward
+        Optional[torch.Tensor],  # d_q_norm_weight
+        Optional[torch.Tensor],  # d_k_norm_weight
+        None,  # qk_norm_eps
     ]:
         saved_tensors = ctx.saved_tensors
         x, norm_weight, norm_bias, x_mean, x_rstd, uvqk_weight, seq_offsets, out = (
@@ -808,6 +860,11 @@ class _HSTUPreprocessAndAttentionFunction(torch.autograd.Function):
                 None,
                 None,
             )
+        q_norm_weight: Optional[torch.Tensor] = None
+        k_norm_weight: Optional[torch.Tensor] = None
+        if ctx.qk_norm:
+            q_norm_weight, k_norm_weight = saved_tensors[idx : idx + 2]
+            idx += 2
 
         if ctx.skip_u:
             duvqk = torch.empty(
@@ -852,6 +909,12 @@ class _HSTUPreprocessAndAttentionFunction(torch.autograd.Function):
                 # pyrefly: ignore [bad-argument-type]
                 sin_rope=k_sin_weights,
             )
+        q_norm_inputs: Optional[_HeadRMSNormInputs] = None
+        k_norm_inputs: Optional[_HeadRMSNormInputs] = None
+        if q_norm_weight is not None and k_norm_weight is not None:
+            q, q_norm_inputs = _head_rms_norm(q, q_norm_weight, ctx.qk_norm_eps)
+            k, k_norm_inputs = _head_rms_norm(k, k_norm_weight, ctx.qk_norm_eps)
+
         # Under torch.compile with optimize_compiled_backward, duvqk is filled
         # through an op that declares it mutates duvqk, so the attention kernel
         # writes dq/dk/dv straight into their slices as in eager.
@@ -899,6 +962,21 @@ class _HSTUPreprocessAndAttentionFunction(torch.autograd.Function):
             attn_dim=ctx.attn_dim,
             hidden_dim=ctx.hidden_dim,
         )
+        d_q_norm_weight: Optional[torch.Tensor] = None
+        d_k_norm_weight: Optional[torch.Tensor] = None
+        if q_norm_inputs is not None and k_norm_inputs is not None:
+            qk_width = ctx.num_heads * ctx.attn_dim
+            dq, dk = duvqk[:, -2 * qk_width :].split(qk_width, dim=1)
+            dq = dq.view_as(q)
+            dk = dk.view_as(k)
+            dq_pre_norm, d_q_norm_weight = _head_rms_norm_bwd(
+                dq.contiguous(), q_norm_inputs, ctx.qk_norm_eps
+            )
+            dk_pre_norm, d_k_norm_weight = _head_rms_norm_bwd(
+                dk.contiguous(), k_norm_inputs, ctx.qk_norm_eps
+            )
+            dq.copy_(dq_pre_norm)
+            dk.copy_(dk_pre_norm)
         if fuse_u_and_bias_grad:
             d_uvqk_bias = copy_u_grad_and_column_sum(_du, duvqk)
             d_uvqk_weight = torch.mm(normed_x.t(), duvqk)
@@ -966,4 +1044,7 @@ class _HSTUPreprocessAndAttentionFunction(torch.autograd.Function):
             None,  # use_rms_norm
             None,  # fuse_u_grad_and_bias_grad
             None,  # optimize_compiled_backward
+            d_q_norm_weight,
+            d_k_norm_weight,
+            None,  # qk_norm_eps
         )
