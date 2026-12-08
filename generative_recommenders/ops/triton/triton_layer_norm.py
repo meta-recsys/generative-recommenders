@@ -1172,13 +1172,14 @@ def _prune_rms_norm_bwd_configs(configs, named_args, **kwargs) -> List[triton.Co
     return _prune_rms_norm_configs(configs, named_args, **kwargs)
 
 
-@triton.autotune(
+@triton_autotune(
     configs=_get_rms_norm_fwd_configs(),
     key=["BLOCK_D", "SILU"],
     prune_configs_by={"early_config_prune": _prune_rms_norm_configs},
 )
 @triton.jit
-def _weighted_rms_norm_fwd(
+# Triton TR001: the shared Hammer wrapper provides normal-mode autotuning.
+def _weighted_rms_norm_fwd(  # noqa: TR001
     X,
     Y,
     W,

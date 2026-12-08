@@ -21,10 +21,17 @@ import unittest
 from unittest import mock
 
 import torch
-from generative_recommenders.common import gpu_unavailable, HammerKernel, set_dev_mode
+from generative_recommenders.common import (
+    gpu_unavailable,
+    HammerKernel,
+    is_dev_mode,
+    set_dev_mode,
+    triton_autotune,
+)
 from generative_recommenders.ops.layer_norm import rms_norm, RMSNorm
 from generative_recommenders.ops.triton import triton_layer_norm
 from generative_recommenders.ops.utils import is_sm100_plus
+from hammer.ops.triton import utils as hammer_triton_utils
 from hammer.ops.triton.cc.utils import set_triton_cc_version
 from hypothesis import given, settings, strategies as st, Verbosity
 
@@ -448,3 +455,74 @@ class RMSNormAutotuneTest(unittest.TestCase):
                 triton_layer_norm._prune_rms_norm_bwd_configs,
             ]:
                 self.assertIs(configs, prune(configs, {}, BLOCK_D=16384))
+
+
+@unittest.skipIf(*gpu_unavailable)
+class RMSNormDevModeTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.assertEqual(triton_autotune.__module__, "hammer.ops.triton.utils")
+        self.previous_mode = is_dev_mode()
+        self.addCleanup(set_dev_mode, self.previous_mode)
+        self.kernel = triton_layer_norm._weighted_rms_norm_fwd
+        self.previous_cache = dict(self.kernel.cache)
+        self.addCleanup(self._restore_cache)
+        self.kernel.cache.clear()
+        remote = mock.patch.object(
+            hammer_triton_utils, "use_remote_cache", return_value=False
+        )
+        remote.start()
+        self.addCleanup(remote.stop)
+        backend = mock.patch.object(
+            hammer_triton_utils,
+            "HammerAutotunerCacheBackend",
+            side_effect=AssertionError("Shared cache access in GPU unit test"),
+        )
+        backend.start()
+        self.addCleanup(backend.stop)
+        # Citrine C3: construct the regression inputs directly on the GPU.
+        self.x = torch.randn((17, 256), device="cuda", dtype=torch.bfloat16)
+        self.weight = torch.rand(256, device="cuda", dtype=torch.float32) + 0.5
+
+    def _restore_cache(self) -> None:
+        self.kernel.cache.clear()
+        self.kernel.cache.update(self.previous_cache)
+
+    def _assert_forward(self, y: torch.Tensor, rstd: torch.Tensor) -> None:
+        expected_rstd = torch.rsqrt(self.x.float().square().mean(dim=1) + 1e-6)
+        expected_y = (self.x.float() * expected_rstd[:, None] * self.weight).to(
+            self.x.dtype
+        )
+        self.assertEqual(rstd.dtype, torch.float32)
+        self.assertEqual(tuple(rstd.shape), (self.x.shape[0],))
+        torch.testing.assert_close(rstd, expected_rstd)
+        torch.testing.assert_close(y, expected_y)
+
+    def test_dev_mode_does_not_benchmark_weighted_forward(self) -> None:
+        set_dev_mode(True)
+        self.assertTrue(is_dev_mode())
+        with mock.patch.object(
+            self.kernel,
+            "_bench",
+            side_effect=AssertionError("Weighted RMS benchmarked in development mode"),
+        ):
+            y, rstd = triton_layer_norm.triton_weighted_rms_norm_fwd(
+                self.x, self.weight, 1e-6
+            )
+            self._assert_forward(y, rstd)
+            repeated_y, repeated_rstd = triton_layer_norm.triton_weighted_rms_norm_fwd(
+                self.x, self.weight, 1e-6
+            )
+        self.assertTrue(torch.equal(y, repeated_y))
+        self.assertTrue(torch.equal(rstd, repeated_rstd))
+
+    def test_normal_mode_autotunes_weighted_forward(self) -> None:
+        set_dev_mode(False)
+        self.assertFalse(is_dev_mode())
+        with mock.patch.object(
+            self.kernel, "_bench", wraps=self.kernel._bench
+        ) as bench:
+            y, rstd = triton_layer_norm.triton_weighted_rms_norm_fwd(
+                self.x, self.weight, 1e-6
+            )
+        self.assertGreater(bench.call_count, 0)
+        self._assert_forward(y, rstd)
