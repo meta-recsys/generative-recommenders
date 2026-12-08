@@ -2070,22 +2070,18 @@ class _Split2DJaggedFunction(torch.autograd.Function):
             assert offsets_a is not None and offsets_b is not None
             B = offsets_a.shape[0] - 1
 
-            # Select the last offset item using torch.index_select instead of
+            # Slice out the last offset item instead of
             # "int(offsets_a[-1].item())" so that it won't cause "Cannot cast
-            # FakeTensor to python number" error for AOTI.
+            # FakeTensor to python number" error for AOTI. Unlike indexing with
+            # torch.tensor(offsets.size(0) - 1), a slice keeps a symbolic batch
+            # size symbolic.
             if torch.compiler.is_compiling():
-                offsets_b_last_idx = torch.tensor(offsets_b.size(0) - 1).to(
-                    offsets_b.device, non_blocking=True
-                )
                 if seq_len_b is None:
                     # pyrefly: ignore [bad-assignment]
-                    seq_len_b = offsets_b.index_select(dim=0, index=offsets_b_last_idx)
+                    seq_len_b = offsets_b[-1:]
                 if seq_len_a is None and total_seq_len is None:
-                    offsets_a_last_idx = torch.tensor(offsets_a.size(0) - 1).to(
-                        offsets_a.device, non_blocking=True
-                    )
                     # pyrefly: ignore [bad-assignment]
-                    seq_len_a = offsets_a.index_select(dim=0, index=offsets_a_last_idx)
+                    seq_len_a = offsets_a[-1:]
             else:
                 if seq_len_b is None:
                     seq_len_b = int(offsets_b[-1].item())
