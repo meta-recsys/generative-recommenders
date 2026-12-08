@@ -1604,6 +1604,146 @@ def _(
     return dx, dweight
 
 
+@maybe_register_custom_op(
+    "generative_recommenders::triton_weighted_rms_norm_fwd_per_head",
+    mutates_args=(),
+)
+def triton_weighted_rms_norm_fwd_per_head(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """RMSNorm of x [L, H, D] over D, with one [D] scale shared by the H heads.
+
+    Returns y [L, H, D] (contiguous) and rstd [H, L]. Each head is normalized
+    by its own launch on the [L, D] view x[:, h], so x only needs a unit last
+    stride: a q or k slice of a wider projection is read in place, where
+    flattening it to [L * H, D] for triton_weighted_rms_norm_fwd would copy it.
+    """
+    assert x.dim() == 3, f"x.dim() == {x.dim()}, expected 3"
+    assert x.stride(-1) == 1, "x needs a unit last stride"
+    L, H, D = x.shape
+    assert weight.dim() == 1 and weight.numel() == D
+    y = torch.empty((L, H, D), dtype=x.dtype, device=x.device)
+    rstd = torch.empty((H, L), dtype=torch.float32, device=x.device)
+    BLOCK_D: int = compute_BLOCK_D(x)
+    if D > BLOCK_D:
+        raise RuntimeError("This rms norm doesn't support feature dim >= 64KB.")
+    if L == 0:
+        return y, rstd
+
+    # pyre-ignore[28]
+    grid = lambda meta: (triton.cdiv(L, meta["BLOCK_N"]),)  # noqa E731
+    for h in range(H):
+        _weighted_rms_norm_fwd[grid](
+            x[:, h],
+            y[:, h],
+            weight,
+            rstd[h],
+            L,
+            D,
+            eps,
+            x.stride(0),
+            y.stride(0),
+            SILU=False,
+            BLOCK_D=BLOCK_D,
+        )
+    return y, rstd
+
+
+@triton_weighted_rms_norm_fwd_per_head.register_fake
+def _(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    L, H, D = x.shape
+    y = torch.empty((L, H, D), dtype=x.dtype, device=x.device)
+    rstd = torch.empty((H, L), dtype=torch.float32, device=x.device)
+    return y, rstd
+
+
+@maybe_register_custom_op(
+    "generative_recommenders::triton_weighted_rms_norm_bwd_per_head_inplace",
+    mutates_args=("dy",),
+)
+def triton_weighted_rms_norm_bwd_per_head_(
+    dy: torch.Tensor,
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    rstd: torch.Tensor,
+    eps: float,
+) -> torch.Tensor:
+    """Backward of triton_weighted_rms_norm_fwd_per_head that overwrites dy
+    [L, H, D] with dx and returns dweight, reduced over every head and row.
+
+    dy and x only need a unit last stride, so dy can be the dq or dk slice of
+    a fused projection gradient. Each head's dx goes through one [L, D]
+    scratch buffer before it is copied into dy: writing dx straight over dy
+    would let the autotuner's repeated benchmark launches read an already
+    overwritten dy.
+    """
+    assert x.dim() == 3 and dy.shape == x.shape
+    assert x.stride(-1) == 1 and dy.stride(-1) == 1
+    L, H, D = x.shape
+    dweight = torch.empty((D,), dtype=weight.dtype, device=x.device)
+    if L == 0:
+        dweight.zero_()
+        return dweight
+
+    BLOCK_D: int = compute_BLOCK_D(x)
+    sms = torch.cuda.get_device_properties(x.device).multi_processor_count
+    tile_num = max(1, min(sms * 8, L // 4, 1024))
+    # One fp32 partial row per tile per head, reduced once below, so dweight
+    # is rounded to weight.dtype only once.
+    _dweight = torch.empty((H * tile_num, D), dtype=torch.float32, device=x.device)
+    dx = torch.empty((L, D), dtype=dy.dtype, device=dy.device)
+    for h in range(H):
+        _weighted_rms_norm_bwd[(tile_num,)](
+            dx,
+            dy[:, h],
+            _dweight[h * tile_num : (h + 1) * tile_num],
+            x[:, h],
+            weight,
+            rstd[h],
+            dx.stride(0),
+            dy.stride(0),
+            x.stride(0),
+            D,
+            eps,
+            N=L,
+            SILU=False,
+            BLOCK_D=BLOCK_D,
+        )
+        dy[:, h].copy_(dx)
+
+    def grid(META):
+        return (triton.cdiv(D, META["BLOCK_D"]),)
+
+    blocks = triton.next_power_of_2(sms * 4)
+    dwdb_BLOCK_D = triton.next_power_of_2(triton.cdiv(D, blocks))
+    dwdb_BLOCK_D = min(max(dwdb_BLOCK_D, 4), 128)
+    _rms_norm_bwd_dwdb[grid](
+        _dweight,
+        dweight,
+        H * tile_num,
+        D,
+        BLOCK_D=dwdb_BLOCK_D,
+    )
+    return dweight
+
+
+@triton_weighted_rms_norm_bwd_per_head_.register_fake
+def _(
+    dy: torch.Tensor,
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    rstd: torch.Tensor,
+    eps: float,
+) -> torch.Tensor:
+    return torch.empty((x.shape[-1],), dtype=weight.dtype, device=x.device)
+
+
 class RMSNormFunction(torch.autograd.Function):
     @staticmethod
     # pyre-ignore[14]

@@ -318,6 +318,64 @@ class StridedGradTest(unittest.TestCase):
         torch.testing.assert_close(got[1], ref[1])
 
 
+class PerHeadRMSNormTest(unittest.TestCase):
+    @unittest.skipIf(*gpu_unavailable)
+    def test_strided_heads_match_flattened_norm(self) -> None:
+        # x and dy are the q and dq slices of a wider projection and its
+        # gradient, as in uvqk and duvqk; the flattened ops need copies.
+        torch.manual_seed(0)
+        L, H, D, eps = 1000, 2, 64, 1e-6
+        proj = torch.randn(L, 4 * H * D, device="cuda", dtype=torch.bfloat16)
+        grad = torch.randn(L, 4 * H * D, device="cuda", dtype=torch.bfloat16)
+        x = proj[:, H * D : 2 * H * D].view(L, H, D)
+        dy = grad[:, H * D : 2 * H * D].view(L, H, D)
+        weight = torch.randn(D, device="cuda", dtype=torch.float32)
+        flat_x = x.reshape(L * H, D)
+        ref_y, ref_rstd = triton_layer_norm.triton_weighted_rms_norm_fwd(
+            flat_x, weight, eps
+        )
+        ref_dx, ref_dw = triton_layer_norm.triton_weighted_rms_norm_bwd(
+            dy.reshape(L * H, D),
+            flat_x,
+            weight,
+            ref_rstd,
+            eps,
+            BLOCK_D=triton_layer_norm.compute_BLOCK_D(flat_x),
+        )
+        proj_before, grad_before = proj.clone(), grad.clone()
+
+        y, rstd = triton_layer_norm.triton_weighted_rms_norm_fwd_per_head(
+            x, weight, eps
+        )
+        dw = triton_layer_norm.triton_weighted_rms_norm_bwd_per_head_(
+            dy, x, weight, rstd, eps
+        )
+
+        # Rows are normalized independently, so per-head launches match the
+        # flattened ones exactly; only dweight's reduction order differs.
+        torch.testing.assert_close(y, ref_y.view(L, H, D), atol=0, rtol=0)
+        torch.testing.assert_close(rstd, ref_rstd.view(L, H).t(), atol=0, rtol=0)
+        torch.testing.assert_close(dy, ref_dx.view(L, H, D), atol=0, rtol=0)
+        torch.testing.assert_close(dw, ref_dw, atol=1e-4, rtol=1e-5)
+        torch.testing.assert_close(proj, proj_before, atol=0, rtol=0)
+        dy_cols = slice(H * D, 2 * H * D)
+        grad_before[:, dy_cols] = grad[:, dy_cols]
+        torch.testing.assert_close(grad, grad_before, atol=0, rtol=0)
+
+    @unittest.skipIf(*gpu_unavailable)
+    def test_no_rows(self) -> None:
+        x = torch.empty(0, 2, 64, device="cuda", dtype=torch.bfloat16)
+        weight = torch.ones(64, device="cuda")
+        y, rstd = triton_layer_norm.triton_weighted_rms_norm_fwd_per_head(
+            x, weight, 1e-6
+        )
+        self.assertEqual((y.shape, rstd.shape), (x.shape, (2, 0)))
+        dw = triton_layer_norm.triton_weighted_rms_norm_bwd_per_head_(
+            torch.empty_like(x), x, weight, rstd, 1e-6
+        )
+        torch.testing.assert_close(dw, torch.zeros_like(weight))
+
+
 class RMSNormAutotuneTest(unittest.TestCase):
     def test_narrow_configs_unchanged(self) -> None:
         with mock.patch.object(triton_layer_norm, "is_sm100_plus", return_value=True):
