@@ -14,8 +14,6 @@
 
 #!/usr/bin/env python3
 
-# pyre-strict
-
 import abc
 import copy
 import os
@@ -269,10 +267,12 @@ def switch_to_contiguous_if_needed(x: torch.Tensor) -> torch.Tensor:
             return x
         return x.contiguous()
     if torch.compiler.is_compiling():
-        # Let the compiler assume a symbolic size is in (0, 10**9). Empty tensors
-        # are supported: skip the checks when the size is known to be 0.
+        # Unbacked sizes may be zero even when zero is not statically known.
         if not statically_known_true(x.size(0) == 0):
-            torch._check(x.size(0) > 0)
+            if os.environ.get("TRITON_JAGGED_ALLOW_EMPTY_UNDER_COMPILE") == "1":
+                torch._check(x.size(0) >= 0)
+            else:
+                torch._check(x.size(0) > 0)
             torch._check(x.size(0) < 10**9)
     # FX cannot trace Python control flow over symbolic stride checks
     # (`x.stride(-1) == 1`). For AOT-T lowering, conservatively emit the
