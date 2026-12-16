@@ -157,7 +157,7 @@ def set_split_concat_2d_jagged_lb_kernel(use_lb: bool) -> None:
 
     The LB kernels size their grid by the packed row count instead of
     max_seq_len x B (see triton_jagged_lb.py). They cover concat without prefix
-    or replace, split without prefix (including skip_left), and their
+    (including replace), split without prefix (including skip_left), and their
     backwards; every other path keeps the existing kernels.
     """
     global SPLIT_CONCAT_2D_JAGGED_USE_LB
@@ -168,7 +168,6 @@ def _should_use_split_concat_2d_jagged_lb(
     values: torch.Tensor,
     offsets_a: Optional[torch.Tensor],
     offsets_b: Optional[torch.Tensor],
-    is_replace: bool,
     n_prefix: int,
 ) -> bool:
     # Not validated on AMD GPUs, so HIP keeps the existing kernels. Like the
@@ -178,7 +177,6 @@ def _should_use_split_concat_2d_jagged_lb(
         and torch.version.hip is None
         and offsets_a is not None
         and offsets_b is not None
-        and not is_replace
         and n_prefix == 0
         and values.is_cuda
     )
@@ -1911,7 +1909,7 @@ class _Concat2DJaggedFunction(torch.autograd.Function):
                 (seq_len_a + seq_len_b, D), device=device, dtype=dtype
             )
         use_lb = _should_use_split_concat_2d_jagged_lb(
-            values_a, offsets_a, offsets_b, is_replace, n_prefix_from_right
+            values_a, offsets_a, offsets_b, n_prefix_from_right
         )
         if use_lb:
             assert offsets_a is not None and offsets_b is not None
@@ -1921,6 +1919,7 @@ class _Concat2DJaggedFunction(torch.autograd.Function):
                 offsets_a=offsets_a,
                 offsets_b=offsets_b,
                 values_out=values_out,
+                is_replace=is_replace,
             )
         else:
             _triton_concat_2D_jagged_internal(
@@ -1984,6 +1983,7 @@ class _Concat2DJaggedFunction(torch.autograd.Function):
                 offsets_b=offsets_b,
                 d_values_a=values_a,
                 d_values_b=values_b,
+                is_replace=is_replace,
             )
         else:
             _triton_split_2D_jagged_internal(
@@ -2103,7 +2103,7 @@ class _Split2DJaggedFunction(torch.autograd.Function):
         )
         # Decide before the dense branches below replace a None offsets.
         use_lb = _should_use_split_concat_2d_jagged_lb(
-            values, offsets_a, offsets_b, False, n_prefix_to_right
+            values, offsets_a, offsets_b, n_prefix_to_right
         )
         if is_dense_a:
             L, _ = values.shape
