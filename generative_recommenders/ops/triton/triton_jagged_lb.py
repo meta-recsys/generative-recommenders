@@ -17,6 +17,8 @@
 Tile output rows and binary-search offsets to find each row's batch.
 Split reuses concat's forward and backward kernels in reverse. With
 skip_left, split returns an empty A and zeros A's rows in the input gradient.
+With is_replace, concat instead writes A's rows with the last len(B[z]) rows
+of each A[z] taken from B[z]; each B[z] must fit in its A[z].
 
 Offsets must start at zero, be nondecreasing, and fit the logical row layout.
 Trailing rows beyond the offsets are zero-filled. Outputs must be contiguous.
@@ -56,33 +58,43 @@ def _concat_2D_jagged_jagged_lb_fwd(  # noqa: TR001
     BLOCK_N: tl.constexpr,
     BLOCK_D: tl.constexpr,
     SKIP_LEFT: tl.constexpr = False,
+    IS_REPLACE: tl.constexpr = False,
 ):
     rows = tl.program_id(0) * BLOCK_N + tl.arange(0, BLOCK_N)
     valid = rows < NOUT
-    # Largest z with offsets_a[z] + offsets_b[z] <= row.
+    # Largest z with offsets_a[z] + offsets_b[z] <= row, or offsets_a[z] <= row
+    # with IS_REPLACE.
     lo = tl.zeros([BLOCK_N], tl.int32)
     hi = tl.zeros([BLOCK_N], tl.int32) + NUM_BATCH
     for _ in tl.range(SEARCH_STEPS):
         active = lo < hi
         mid = (lo + hi) >> 1
-        boundary = tl.load(OffsetsA + mid * stride_oa) + tl.load(
-            OffsetsB + mid * stride_ob
-        )
+        boundary = tl.load(OffsetsA + mid * stride_oa)
+        if not IS_REPLACE:
+            boundary += tl.load(OffsetsB + mid * stride_ob)
         advance = active & (boundary <= rows)
         lo = tl.where(advance, mid + 1, lo)
         hi = tl.where(active & ~advance, mid, hi)
     z = lo - 1
-    start_a = tl.load(OffsetsA + z * stride_oa)
     end_a = tl.load(OffsetsA + (z + 1) * stride_oa)
     start_b = tl.load(OffsetsB + z * stride_ob)
     end_b = tl.load(OffsetsB + (z + 1) * stride_ob)
-    from_a = rows < end_a + start_b
-    mapped = valid & (rows >= start_a + start_b) & (rows < end_a + end_b)
-    if SKIP_LEFT:
-        # A rows are stored as zeros without being loaded.
-        mapped = mapped & ~from_a
-    row_a = (rows - start_b).to(tl.int64) * stride_ar
-    row_b = (rows - end_a).to(tl.int64) * stride_br
+    if IS_REPLACE:
+        # Output row r of A[z] comes from B row r - end_a + end_b once it is
+        # within len(B[z]) of end_a.
+        from_a = rows < end_a - (end_b - start_b)
+        mapped = valid & (rows < end_a)
+        row_a = rows.to(tl.int64) * stride_ar
+        row_b = (rows - end_a + end_b).to(tl.int64) * stride_br
+    else:
+        start_a = tl.load(OffsetsA + z * stride_oa)
+        from_a = rows < end_a + start_b
+        mapped = valid & (rows >= start_a + start_b) & (rows < end_a + end_b)
+        if SKIP_LEFT:
+            # A rows are stored as zeros without being loaded.
+            mapped = mapped & ~from_a
+        row_a = (rows - start_b).to(tl.int64) * stride_ar
+        row_b = (rows - end_a).to(tl.int64) * stride_br
     cols = tl.arange(0, BLOCK_D)
     col_mask = cols[None, :] < D
     load_mask = mapped[:, None] & col_mask
@@ -113,6 +125,7 @@ def _concat_2D_jagged_jagged_lb_bwd_side(
     BLOCK_N: tl.constexpr,
     BLOCK_D: tl.constexpr,
     IS_A: tl.constexpr,
+    IS_REPLACE: tl.constexpr,
 ):
     rows = pid * BLOCK_N + tl.arange(0, BLOCK_N)
     valid = rows < N
@@ -128,13 +141,26 @@ def _concat_2D_jagged_jagged_lb_bwd_side(
     z = lo - 1
     end_own = tl.load(OffsetsOwn + (z + 1) * stride_own)
     # A row a comes from output row a + offsets_b[z]; B row b comes from
-    # output row b + offsets_a[z + 1].
-    if IS_A:
-        shift = tl.load(OffsetsOther + z * stride_other)
+    # output row b + offsets_a[z + 1]. With IS_REPLACE, A row a comes from
+    # output row a unless B[z] replaced it, and B row b comes from output row
+    # b + offsets_a[z + 1] - offsets_b[z + 1].
+    if IS_A or IS_REPLACE:
+        other_start = tl.load(OffsetsOther + z * stride_other)
+    if not IS_A or IS_REPLACE:
+        other_end = tl.load(OffsetsOther + (z + 1) * stride_other)
+    end_mapped = end_own
+    if IS_A and IS_REPLACE:
+        end_mapped -= other_end - other_start
+        src_idx = rows
+    elif IS_A:
+        src_idx = rows + other_start
     else:
-        shift = tl.load(OffsetsOther + (z + 1) * stride_other)
-    mapped = valid & (rows < end_own)
-    src_rows = (rows + shift).to(tl.int64) * stride_gr
+        shift = other_end - end_own if IS_REPLACE else other_end
+        src_idx = rows + shift
+    mapped = valid & (rows < end_mapped)
+    if not IS_A and IS_REPLACE:
+        mapped = mapped & (src_idx >= other_start)
+    src_rows = src_idx.to(tl.int64) * stride_gr
     cols = tl.arange(0, BLOCK_D)
     col_mask = cols[None, :] < D
     load_mask = mapped[:, None] & col_mask
@@ -165,6 +191,7 @@ def _concat_2D_jagged_jagged_lb_bwd(  # noqa: TR001
     SEARCH_STEPS: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_D: tl.constexpr,
+    IS_REPLACE: tl.constexpr = False,
 ):
     # Programs [0, blocks_a) write GradA and the rest write GradB. Each branch
     # stores into its own destination so the stores stay contiguous.
@@ -188,6 +215,7 @@ def _concat_2D_jagged_jagged_lb_bwd(  # noqa: TR001
             BLOCK_N,
             BLOCK_D,
             True,
+            IS_REPLACE,
         )
     else:
         _concat_2D_jagged_jagged_lb_bwd_side(
@@ -207,6 +235,7 @@ def _concat_2D_jagged_jagged_lb_bwd(  # noqa: TR001
             BLOCK_N,
             BLOCK_D,
             False,
+            IS_REPLACE,
         )
 
 
@@ -218,10 +247,13 @@ def triton_concat_2D_jagged_jagged_lb_fwd(
     offsets_b: torch.Tensor,
     values_out: torch.Tensor,
     skip_left: bool = False,
+    is_replace: bool = False,
 ) -> None:
     """Fill contiguous values_out [Na + Nb, D] with A[z] followed by B[z].
 
     With skip_left, values_a is not read and the A rows are stored as zeros.
+    With is_replace, values_out is [Na, D] and holds A[z] with its last
+    len(B[z]) rows replaced by B[z].
     """
     n, d = values_out.shape
     if n == 0 or d == 0:
@@ -249,6 +281,7 @@ def triton_concat_2D_jagged_jagged_lb_fwd(
         BLOCK_N=_BLOCK_N,
         BLOCK_D=1 << (d - 1).bit_length(),
         SKIP_LEFT=skip_left,
+        IS_REPLACE=is_replace,
         num_warps=_NUM_WARPS,
     )
 
@@ -259,10 +292,12 @@ def triton_concat_2D_jagged_jagged_lb_bwd(
     offsets_b: torch.Tensor,
     d_values_a: torch.Tensor,
     d_values_b: torch.Tensor,
+    is_replace: bool = False,
 ) -> None:
     """Split d_out [Na + Nb, D] into contiguous d_values_a [Na, D] and d_values_b [Nb, D].
 
-    A 0-row d_values_a skips the A side, so only d_values_b is written.
+    A 0-row d_values_a skips the A side, so only d_values_b is written. With
+    is_replace, d_out is [Na, D] and the replaced A rows get zero gradient.
     """
     na, d = d_values_a.shape
     nb = d_values_b.size(0)
@@ -291,6 +326,7 @@ def triton_concat_2D_jagged_jagged_lb_bwd(
         SEARCH_STEPS=num_batch.bit_length(),
         BLOCK_N=_BLOCK_N,
         BLOCK_D=1 << (d - 1).bit_length(),
+        IS_REPLACE=is_replace,
         num_warps=_NUM_WARPS,
     )
 
