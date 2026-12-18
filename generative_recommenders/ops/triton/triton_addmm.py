@@ -18,6 +18,7 @@
 
 import inspect
 import math
+import os
 from typing import List, Optional, Tuple
 
 import torch
@@ -1802,6 +1803,45 @@ def triton_addmm_fwd_fake(
     return torch.empty((M, N), device=x.device, dtype=x.dtype)
 
 
+_ADDMM_BWD_SPLIT_K: int = int(os.environ.get("GR_ADDMM_BWD_SPLIT_K", "0"))
+_ADDMM_BWD_SPLIT_K_MIN_K: int = int(
+    os.environ.get("GR_ADDMM_BWD_SPLIT_K_MIN_K", "262144")
+)
+
+
+def set_addmm_bwd_split_k(num_splits: int, min_k: Optional[int] = None) -> None:
+    """Configure batched split-K for skinny-output giant-K dW GEMMs in triton_addmm_bwd."""
+    global _ADDMM_BWD_SPLIT_K, _ADDMM_BWD_SPLIT_K_MIN_K
+    _ADDMM_BWD_SPLIT_K = num_splits
+    if min_k is not None:
+        _ADDMM_BWD_SPLIT_K_MIN_K = min_k
+
+
+def _split_k_dw_mm(
+    x: torch.Tensor,
+    dz: torch.Tensor,
+    num_splits: int,
+) -> torch.Tensor:
+    k, m = x.shape
+    n = dz.shape[1]
+    k_chunk = k // num_splits
+    k_main = k_chunk * num_splits
+    x_t = x[:k_main].reshape(num_splits, k_chunk, m).transpose(1, 2)
+    dz_b = dz[:k_main].reshape(num_splits, k_chunk, n)
+    dw = torch.bmm(x_t, dz_b).sum(dim=0, dtype=torch.float32)
+    dw = dw + torch.mm(x[k_main:].t(), dz[k_main:]).to(torch.float32)
+    return dw.to(x.dtype)
+
+
+def maybe_split_k_dw_mm(
+    x: torch.Tensor,
+    dz: torch.Tensor,
+) -> torch.Tensor:
+    if _ADDMM_BWD_SPLIT_K > 1 and x.is_cuda and x.shape[0] >= _ADDMM_BWD_SPLIT_K_MIN_K:
+        return _split_k_dw_mm(x, dz, _ADDMM_BWD_SPLIT_K)
+    return torch.mm(x.t(), dz)
+
+
 def triton_addmm_bwd(
     x: torch.Tensor,
     w: torch.Tensor,
@@ -1812,7 +1852,7 @@ def triton_addmm_bwd(
         dy = torch.sum(dz, dim=0)
     else:
         dy = dz
-    dw = torch.mm(x.t(), dz)
+    dw = maybe_split_k_dw_mm(x, dz)
     dx = torch.mm(dz, w.t())
 
     return dx, dw, dy

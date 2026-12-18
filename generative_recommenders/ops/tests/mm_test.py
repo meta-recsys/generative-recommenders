@@ -22,6 +22,7 @@ from typing import Optional
 import torch
 from generative_recommenders.common import gpu_unavailable, HammerKernel
 from generative_recommenders.ops.mm import addmm
+from generative_recommenders.ops.triton import triton_addmm
 from hypothesis import given, settings, strategies as st, Verbosity
 
 
@@ -159,3 +160,24 @@ class MMlTest(unittest.TestCase):
             torch.testing.assert_close(ref_dx, real_dx, atol=atol, rtol=rtol)
             torch.testing.assert_close(ref_dw, real_dw, atol=atol, rtol=rtol)
             torch.testing.assert_close(ref_dy, real_dy, atol=atol, rtol=rtol)
+
+    def test_split_k_dw_config_and_parity(self) -> None:
+        orig_splits = triton_addmm._ADDMM_BWD_SPLIT_K
+        orig_min_k = triton_addmm._ADDMM_BWD_SPLIT_K_MIN_K
+        try:
+            triton_addmm.set_addmm_bwd_split_k(0, min_k=131072)
+            self.assertEqual(triton_addmm._ADDMM_BWD_SPLIT_K_MIN_K, 131072)
+            triton_addmm.set_addmm_bwd_split_k(8)
+            self.assertEqual(triton_addmm._ADDMM_BWD_SPLIT_K, 8)
+            self.assertEqual(triton_addmm._ADDMM_BWD_SPLIT_K_MIN_K, 131072)
+
+            torch.manual_seed(0)
+            device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+            for k in (512, 523):
+                x = torch.randn((k, 16), device=device, dtype=torch.float32)
+                dz = torch.randn((k, 32), device=device, dtype=torch.float32)
+                ref = torch.mm(x.t(), dz)
+                opt = triton_addmm._split_k_dw_mm(x, dz, num_splits=8)
+                torch.testing.assert_close(opt, ref, rtol=1e-4, atol=1e-4)
+        finally:
+            triton_addmm.set_addmm_bwd_split_k(orig_splits, min_k=orig_min_k)
