@@ -17,6 +17,7 @@ from generative_recommenders.common import (
 )
 from generative_recommenders.ops.cpp.cuda_hstu_attention import cuda_hstu_mha
 from generative_recommenders.ops.hstu_attention import delta_hstu_mha, hstu_mha
+from generative_recommenders.ops.utils import is_sm100_plus
 
 try:
     from hammer.ops.ragged_hstu_attention import ragged_hstu_mha
@@ -32,6 +33,8 @@ def _get_kernel(provider: str) -> HammerKernel:
         return HammerKernel.TLX
     elif provider == "pytorch":
         return HammerKernel.PYTORCH
+    elif provider == "cutedsl":
+        return HammerKernel.CUTEDSL
     else:
         raise ValueError(f"Unknown provider {provider}")
 
@@ -173,6 +176,22 @@ def main(  # noqa: C901
         line_vals.append("tlx")
         line_names.append("tlx")
         styles.append(("cyan", "-"))
+    # The only configuration HammerKernel.CUTEDSL implements.
+    if (
+        is_sm100_plus()
+        and num_softmax_heads == heads
+        and max_attn_len == 32
+        and min_full_attn_seq_len == 1
+        and contextual_seq_len == 0
+        and target_size == 0
+        and not has_delta_q
+        and not dynamic_attn_scale
+        and attn_dim == hidden_dim == 64
+        and dtype == torch.bfloat16
+    ):
+        line_vals.append("cutedsl")
+        line_names.append("cutedsl")
+        styles.append(("magenta", "-"))
 
     bench_backward = False if has_delta_q else bench_backward
     modes = []
@@ -289,6 +308,17 @@ def main(  # noqa: C901
             device=torch.device("cuda"),
         ).uniform_(-0.01, 0.01)
         q, k, v = torch.split(x, [attn_dim, attn_dim, hidden_dim], dim=-1)
+        if provider == "cutedsl":
+            # Head-contiguous q / k / v (read in place); the [L, H, 3 * D] split above would be copied every call.
+            q, k, v = (
+                torch.empty(
+                    (L, 3, heads, attn_dim),
+                    dtype=dtype,
+                    device=torch.device("cuda"),
+                )
+                .uniform_(-0.01, 0.01)
+                .unbind(1)
+            )
         delta_q = torch.empty(
             (batch_size * delta_size, heads, attn_dim),
             dtype=dtype,
@@ -320,6 +350,7 @@ def main(  # noqa: C901
             "flash_cuda",
             "tlx",
             "ragged",
+            "cutedsl",
         ]
         if has_delta_q:
             fn = lambda: delta_hstu_mha(  # noqa E731
@@ -376,6 +407,22 @@ def main(  # noqa: C901
                     num_targets=num_targets,
                     sort_by_length=False,
                     num_softmax_heads=num_softmax_heads,
+                )
+            elif provider == "cutedsl":
+                fn = lambda: hstu_mha(  # noqa E731
+                    max_seq_len=seq_len,
+                    alpha=alpha,
+                    q=q,
+                    k=k,
+                    v=v,
+                    seq_offsets=seq_offsets,
+                    causal=causal,
+                    dropout_pr=0.0,
+                    training=True,
+                    max_attn_len=max_attn_len,
+                    min_full_attn_seq_len=min_full_attn_seq_len,
+                    num_softmax_heads=num_softmax_heads,
+                    kernel=HammerKernel.CUTEDSL,
                 )
             elif provider == "ragged":
                 fn = lambda: ragged_hstu_mha(  # noqa E731
