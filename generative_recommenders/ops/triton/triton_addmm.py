@@ -16,9 +16,11 @@
 
 #!/usr/bin/env python3
 
+import functools
 import inspect
+import logging
 import math
-from typing import List, Optional, Tuple
+from typing import List, Optional, Set, Tuple
 
 import torch
 
@@ -44,6 +46,18 @@ except ImportError:
     tlx = None
     HAS_TLX = False
 
+try:
+    # @manual=//triton:triton
+    from triton.tlx.ops import (
+        addmm as tlx_ops_addmm,
+        InvalidInput as TLXInvalidInput,
+        UnsupportedOp as TLXUnsupportedOp,
+    )
+except ImportError:
+    tlx_ops_addmm = None
+    TLXInvalidInput = ValueError
+    TLXUnsupportedOp = RuntimeError
+
 from generative_recommenders.common import triton_autotune
 
 try:
@@ -55,6 +69,8 @@ except ImportError:
     TMA_AVAILABLE = False
     pass
 
+
+logger: logging.Logger = logging.getLogger(__name__)
 
 ENABLE_FULL_TURNING_SPACE = False
 
@@ -1743,6 +1759,64 @@ def triton_addmm_fwd_tma_ws_persistent_tlx(
     return z
 
 
+@functools.lru_cache(maxsize=None)
+def _is_sm80(device: torch.device) -> bool:
+    return torch.cuda.get_device_capability(device) == (8, 0)
+
+
+# Devices for which this Triton's `triton.tlx.ops` has no addmm.
+_TLX_ADDMM_UNSUPPORTED: Set[torch.device] = set()
+
+
+def _tlx_addmm_sm80(
+    x: torch.Tensor, w: torch.Tensor, y: torch.Tensor, z: torch.Tensor
+) -> bool:
+    """Writes z = x @ w + y with the `triton.tlx.ops.addmm` sm80 kernel when it
+    takes these inputs, and returns whether it did.
+
+    The TLX kernel serves the (N,)-bias form: BF16, row-major x and w, M >= 128,
+    N % 128 == 0, and K a multiple of 32 that splits into at least two k-steps.
+    tlx.ops raises InvalidInput for anything else. The full-residual form
+    (y [M, N]) stays on `_addmm_fwd`, which the TLX kernel did not beat there.
+    """
+    if (
+        tlx_ops_addmm is None
+        or not HAS_TLX
+        or y.dim() != 1
+        or not x.is_cuda
+        or torch.compiler.is_compiling()
+        or not _is_sm80(x.device)
+        or x.device in _TLX_ADDMM_UNSUPPORTED
+    ):
+        return False
+    try:
+        with torch.no_grad():
+            tlx_ops_addmm(y, x, w, out=z)
+    except TLXInvalidInput:
+        return False
+    except TLXUnsupportedOp as e:
+        _TLX_ADDMM_UNSUPPORTED.add(x.device)
+        logger.warning(
+            "triton.tlx.ops.addmm unavailable on %s, using _addmm_fwd: %s",
+            x.device,
+            e,
+        )
+        return False
+    except ValueError as e:
+        # Copies without sm80 support (3.8, 3.9) don't know the architecture
+        # at all; only that error is permanent for the device. Anything else
+        # falls back for this call alone, so a later shape still tries TLX.
+        if "unrecognized CUDA compute capability" in str(e):
+            _TLX_ADDMM_UNSUPPORTED.add(x.device)
+            logger.warning(
+                "triton.tlx.ops.addmm unavailable on %s, using _addmm_fwd: %s",
+                x.device,
+                e,
+            )
+        return False
+    return True
+
+
 @maybe_register_custom_op("generative_recommenders::triton_addmm_fwd", mutates_args=())
 def triton_addmm_fwd(
     x: torch.Tensor,
@@ -1760,6 +1834,8 @@ def triton_addmm_fwd(
     # Allocate output
     z = torch.empty((M, N), device=x.device, dtype=x.dtype)
     if M == 0 or N == 0:
+        return z
+    if _tlx_addmm_sm80(x, w, y, z):
         return z
 
     grid = lambda meta: (  # noqa E731

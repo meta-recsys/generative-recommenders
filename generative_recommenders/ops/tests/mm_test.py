@@ -18,10 +18,12 @@
 
 import unittest
 from typing import Optional
+from unittest.mock import patch
 
 import torch
 from generative_recommenders.common import gpu_unavailable, HammerKernel
 from generative_recommenders.ops.mm import addmm
+from generative_recommenders.ops.triton import triton_addmm as triton_addmm_module
 from hypothesis import given, settings, strategies as st, Verbosity
 
 
@@ -159,3 +161,64 @@ class MMlTest(unittest.TestCase):
             torch.testing.assert_close(ref_dx, real_dx, atol=atol, rtol=rtol)
             torch.testing.assert_close(ref_dw, real_dw, atol=atol, rtol=rtol)
             torch.testing.assert_close(ref_dy, real_dy, atol=atol, rtol=rtol)
+
+    @unittest.skipIf(*gpu_unavailable)
+    @unittest.skipIf(
+        triton_addmm_module.tlx_ops_addmm is None
+        or not torch.cuda.is_available()
+        or torch.cuda.get_device_capability(torch.device("cuda")) != (8, 0),
+        "needs an A100 and a Triton with triton.tlx.ops",
+    )
+    def test_addmm_tlx_sm80(self) -> None:
+        probe = torch.zeros((128, 128), dtype=torch.bfloat16, device="cuda")
+        try:
+            triton_addmm_module.tlx_ops_addmm(probe[0], probe, probe)
+        except triton_addmm_module.TLXInvalidInput:
+            raise
+        except (triton_addmm_module.TLXUnsupportedOp, ValueError):
+            self.skipTest("this Triton's triton.tlx.ops has no sm80 addmm")
+        # (M, N, K, 1-D bias, served by the TLX kernel)
+        cases = [
+            (1000, 1024, 512, True, True),
+            (777, 2048, 384, True, True),
+            (5000, 1024, 256, True, True),
+            (1000, 512, 1536, False, False),
+            (1000, 1024, 64, True, False),
+        ]
+        for M, N, K, bias_1d, uses_tlx in cases:
+            torch.manual_seed(M + N + K)
+            x = torch.randn((M, K), dtype=torch.bfloat16, device="cuda")
+            w = torch.randn((K, N), dtype=torch.bfloat16, device="cuda")
+            y = torch.randn(
+                (N,) if bias_1d else (M, N), dtype=torch.bfloat16, device="cuda"
+            )
+            z = torch.empty((M, N), dtype=torch.bfloat16, device="cuda")
+            self.assertEqual(triton_addmm_module._tlx_addmm_sm80(x, w, y, z), uses_tlx)
+            with patch.object(triton_addmm_module, "tlx_ops_addmm", None):
+                ref = triton_addmm_module.triton_addmm_fwd(x, w, y)
+            torch.testing.assert_close(
+                triton_addmm_module.triton_addmm_fwd(x, w, y), ref
+            )
+            if uses_tlx:
+                torch.testing.assert_close(z, ref)
+        # Only the unknown-architecture ValueError disables TLX for the device.
+        x = torch.randn((128, 128), dtype=torch.bfloat16, device="cuda")
+        args = (x, x, x[0], torch.empty_like(x))
+        unsupported = triton_addmm_module._TLX_ADDMM_UNSUPPORTED
+        try:
+            with patch.object(
+                triton_addmm_module,
+                "tlx_ops_addmm",
+                side_effect=ValueError("some other failure"),
+            ):
+                self.assertFalse(triton_addmm_module._tlx_addmm_sm80(*args))
+            self.assertNotIn(x.device, unsupported)
+            with patch.object(
+                triton_addmm_module,
+                "tlx_ops_addmm",
+                side_effect=ValueError("unrecognized CUDA compute capability (8, 0)"),
+            ):
+                self.assertFalse(triton_addmm_module._tlx_addmm_sm80(*args))
+            self.assertIn(x.device, unsupported)
+        finally:
+            unsupported.discard(x.device)
