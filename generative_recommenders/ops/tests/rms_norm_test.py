@@ -91,6 +91,22 @@ class LayerNormTest(unittest.TestCase):
         )
 
     @unittest.skipIf(*gpu_unavailable)
+    def test_rms_norm_bwd_partial_tiles(self) -> None:
+        # A final unpaired row leaves a nonzero weight gradient after cancellation.
+        rows, width = 32769, 1536
+        x = torch.ones((rows, width), device="cuda", dtype=torch.bfloat16)
+        weight = torch.ones(width, device=x.device, dtype=x.dtype)
+        dy = torch.ones_like(x)
+        dy[:, 1::2] = -1
+        dy[1::2].neg_()
+        rstd = torch.full((rows,), (1.0 + 1e-5) ** -0.5, device=x.device)
+        dx, dw = triton_layer_norm.triton_weighted_rms_norm_bwd(
+            dy, x, weight, rstd, 1e-5, 2048
+        )
+        torch.testing.assert_close(dx, dy)
+        torch.testing.assert_close(dw, dy[-1])
+
+    @unittest.skipIf(*gpu_unavailable)
     @unittest.skipUnless(is_sm100_plus(), "Wide RMS autotuning regression for SM100")
     def test_rms_norm_wide(self) -> None:
         for N, D, dtype in [

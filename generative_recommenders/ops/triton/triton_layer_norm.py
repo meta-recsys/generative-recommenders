@@ -1551,8 +1551,19 @@ def triton_weighted_rms_norm_bwd(
         dweight.zero_()
         return dx, dweight
 
-    sms = torch.cuda.get_device_properties(x.device).multi_processor_count
-    tile_num = max(1, min(sms * 8, N // 4, 1024))
+    props = torch.cuda.get_device_properties(x.device)
+    sms = props.multi_processor_count
+    if (
+        D == 1536
+        and N >= 32768
+        and not silu
+        and x.dtype == dy.dtype == weight.dtype == torch.bfloat16
+        and rstd.dtype == torch.float32
+        and props.name == "NVIDIA B200"
+    ):
+        tile_num = 2048
+    else:
+        tile_num = max(1, min(sms * 8, N // 4, 1024))
     _dweight = torch.empty((tile_num, D), dtype=torch.float32, device=x.device)
 
     _weighted_rms_norm_bwd[(tile_num,)](
