@@ -99,7 +99,7 @@ def _triton_aot_layer_norm_mul_dropout(
         u.stride(0),
         y.stride(0),
         # pyrefly: ignore [bad-argument-type]
-        SILU_U=silu_u,
+        CONCAT_U_SILU_U=silu_u,
         # pyrefly: ignore [bad-argument-type]
         BLOCK_D=BLOCK_D,
         # pyrefly: ignore [bad-argument-type]
@@ -141,7 +141,7 @@ def aot_triton_kernel_wrapper_layer_norm_mul_dropout(
             eps=eps,
             dropout_ratio=dropout_ratio,
             training=training,
-            silu_u=silu_u,
+            concat_u_silu_u=silu_u,
             concat_u=concat_ux,
             concat_x=concat_ux,
             mul_u_activation_type=mul_u_activation_type,
