@@ -18,6 +18,7 @@
 
 
 import functools
+import logging
 import os
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -72,6 +73,123 @@ def _get_layer_norm_fwd_configs() -> List[triton.Config]:
     return configs
 
 
+_LN_LARGE_ROWS: int = 1 << 20
+
+
+def _ln_rows_bucket(n: int) -> int:
+    """Row-count bucket of a multi-row LayerNorm launch with
+    GR_LN_ROWS_BUCKET=1 (read per launch, default off): calls of at least
+    2**20 rows share one bucket, smaller calls use the parent autotuner (0).
+    Two classes only: a row count that wanders across a finer boundary
+    mid-training retunes on that rank alone and stalls every rank at the next
+    collective."""
+    if os.environ.get("GR_LN_ROWS_BUCKET", "0") != "1":
+        return 0
+    return _LN_LARGE_ROWS if n >= _LN_LARGE_ROWS else 0
+
+
+_ln_bucket_tuners: Dict[Tuple[int, int], Any] = {}
+
+
+def _ln_tuned(kernel: Any, n: int) -> Any:
+    """``kernel`` (an autotuned multi-row LayerNorm kernel keyed on BLOCK_D) with
+    one autotuner per row-count bucket over the same JIT function, so a config
+    tuned on a small call does not serve a multi-million-row call of the same
+    width. The kernels and their signatures (TritonCC specs) are unchanged;
+    without GR_LN_ROWS_BUCKET=1 this launches ``kernel`` itself."""
+    bucket = 0 if torch.compiler.is_compiling() else _ln_rows_bucket(n)
+    if bucket == 0:
+        return kernel
+    key = (id(kernel), bucket)
+    tuner = _ln_bucket_tuners.get(key)
+    if tuner is None:
+        # Keeps the parent's early config prune (the HIP/spill prune callbacks).
+        prune = getattr(kernel, "early_config_prune", None)
+        tuner = triton_autotune(
+            configs=kernel.configs,
+            key=list(kernel.keys),
+            prune_configs_by={"early_config_prune": prune} if prune else None,
+        )(kernel.fn)
+        _ln_bucket_tuners[key] = tuner
+    # Follows the parent's config list (tests narrow it).
+    tuner.configs = kernel.configs
+    return tuner
+
+
+# GR_LN_PRUNE_SPILL_CONFIGS=1 (read at import; off keeps the autotuners
+# unchanged): on CUDA sm100+, do not benchmark multi-row LayerNorm candidates
+# whose [BLOCK_N, BLOCK_D] tile exceeds GR_LN_PRUNE_SPILL_MAX_ELEMS_PER_THREAD
+# elements per thread. Such candidates spill to local memory (BLOCK_D=4096,
+# BLOCK_N=16, num_warps=1: ~36 KB/thread in _weighted_layer_norm_bwd_dx), and one
+# launch grows the CUDA local-memory reservation (per-thread stack x 2048 threads
+# x #SMs, ~10 GiB on B200) for the rest of the process. Each config computes the
+# same math, so this only narrows the candidate set; the default limit keeps
+# every config the B200 job selected.
+_LN_PRUNE_SPILL_CONFIGS: bool = os.environ.get("GR_LN_PRUNE_SPILL_CONFIGS", "0") == "1"
+_LN_PRUNE_SPILL_MAX_ELEMS_PER_THREAD: int = int(
+    os.environ.get("GR_LN_PRUNE_SPILL_MAX_ELEMS_PER_THREAD", "128")
+)
+
+
+def _prune_spilling_layer_norm_configs(
+    configs: List[triton.Config], named_args, **kwargs
+) -> List[triton.Config]:
+    """early_config_prune for the kernels using _get_layer_norm_fwd_configs."""
+    block_d = kwargs.get("BLOCK_D", named_args.get("BLOCK_D"))
+    x = named_args.get("X")
+    if (
+        block_d is None
+        or not isinstance(x, torch.Tensor)
+        or not x.is_cuda
+        or torch.version.hip is not None
+        or torch.compiler.is_compiling()
+        or torch.is_inference_mode_enabled()
+        or torch.cuda.get_device_capability(x.device)[0] < 10
+    ):
+        return configs
+    kept = [
+        c
+        for c in configs
+        if c.kwargs["BLOCK_N"] * block_d
+        <= _LN_PRUNE_SPILL_MAX_ELEMS_PER_THREAD * 32 * c.num_warps
+    ]
+    if not kept:
+        return configs
+    logging.getLogger(__name__).info(
+        "GR_LN_PRUNE_SPILL_CONFIGS: BLOCK_D=%d dtype=%s autotunes %d/%d "
+        "configs (BLOCK_N*BLOCK_D/(32*num_warps) <= %d)",
+        block_d,
+        x.dtype,
+        len(kept),
+        len(configs),
+        _LN_PRUNE_SPILL_MAX_ELEMS_PER_THREAD,
+    )
+    return kept
+
+
+_LN_PRUNE_CONFIGS_BY = (
+    {"early_config_prune": _prune_spilling_layer_norm_configs}
+    if _LN_PRUNE_SPILL_CONFIGS
+    else None
+)
+
+
+def _with_spill_prune(prune_configs_by):
+    """Chains the spill prune after an existing early_config_prune (when on)."""
+    if not _LN_PRUNE_SPILL_CONFIGS:
+        return prune_configs_by
+    base = (prune_configs_by or {}).get("early_config_prune")
+    if base is None:
+        return _LN_PRUNE_CONFIGS_BY
+
+    def _prune(configs, named_args, **kwargs):
+        return _prune_spilling_layer_norm_configs(
+            base(configs, named_args, **kwargs), named_args, **kwargs
+        )
+
+    return {**prune_configs_by, "early_config_prune": _prune}
+
+
 def _bwd_pre_hook(nargs):
     nargs["DW"].zero_()
     if "DB" in nargs:
@@ -108,6 +226,7 @@ def _get_norm_bwd_configs() -> List[triton.Config]:
 @triton_autotune(
     configs=_get_layer_norm_fwd_configs(),
     key=["BLOCK_D"],
+    prune_configs_by=_LN_PRUNE_CONFIGS_BY,
 )
 @triton.jit
 def _layer_norm_fwd(
@@ -240,7 +359,7 @@ def _hip_bwd_dx_prune_configs_by(
 @triton_autotune(
     configs=_get_layer_norm_fwd_configs(),
     key=["BLOCK_D", "IS_SWISH"] if _HIP_FWD_PRUNE else ["BLOCK_D"],
-    prune_configs_by=(
+    prune_configs_by=_with_spill_prune(
         {"early_config_prune": _prune_hip_fwd_configs} if _HIP_FWD_PRUNE else None
     ),
 )
@@ -371,7 +490,7 @@ def _layer_norm_bwd_dx(
 @triton_autotune(
     configs=_get_layer_norm_fwd_configs(),
     key=["BLOCK_D", "IS_SWISH"] if _HIP_BWD_DX_PRUNE else ["BLOCK_D"],
-    prune_configs_by=_hip_bwd_dx_prune_configs_by(_HIP_BWD_DX_PRUNE),
+    prune_configs_by=_with_spill_prune(_hip_bwd_dx_prune_configs_by(_HIP_BWD_DX_PRUNE)),
 )
 @triton.jit
 def _weighted_layer_norm_bwd_dx(
@@ -740,7 +859,7 @@ def triton_weighted_layer_norm_fwd(
     # pyre-ignore[28]
     grid = lambda meta: (triton.cdiv(N, meta["BLOCK_N"]),)  # noqa E731
     if learnable:
-        _weighted_layer_norm_fwd[grid](
+        _ln_tuned(_weighted_layer_norm_fwd, N)[grid](
             x,
             y,
             weight,
@@ -758,7 +877,7 @@ def triton_weighted_layer_norm_fwd(
             COMPUTE_MEAN_AND_RSTD=compute_mean_and_rstd,
         )
     else:
-        _layer_norm_fwd[grid](
+        _ln_tuned(_layer_norm_fwd, N)[grid](
             x,
             y,
             out_mean,
@@ -822,7 +941,7 @@ def _triton_weighted_layer_norm_bwd_impl(
             dbias.zero_()
             return dx, dweight, dbias
         # pyre-ignore[28]
-        _weighted_layer_norm_bwd_dx[(tile_num,)](
+        _ln_tuned(_weighted_layer_norm_bwd_dx, N)[(tile_num,)](
             dx,
             dy,
             _dweight,
@@ -1310,7 +1429,9 @@ def _weighted_rms_norm_bwd_dx(
 @triton_autotune(
     configs=_get_rms_norm_bwd_configs(),
     key=["BLOCK_D", "SILU"],
-    prune_configs_by={"early_config_prune": _prune_rms_norm_bwd_configs},
+    prune_configs_by=_with_spill_prune(
+        {"early_config_prune": _prune_rms_norm_bwd_configs}
+    ),
 )
 @triton.jit
 def _weighted_rms_norm_bwd(
@@ -1967,7 +2088,7 @@ class SwishLayerNormFunction(torch.autograd.Function):
 
         # pyre-ignore[28]
         grid = lambda meta: (triton.cdiv(N, meta["BLOCK_N"]),)  # noqa E731
-        _weighted_layer_norm_fwd[grid](
+        _ln_tuned(_weighted_layer_norm_fwd, N)[grid](
             x,
             y,
             weight,
@@ -2007,7 +2128,7 @@ class SwishLayerNormFunction(torch.autograd.Function):
             dbias.zero_()
             return dx, dweight, dbias, None
         # pyre-ignore[28]
-        _weighted_layer_norm_bwd_dx[(tile_num,)](
+        _ln_tuned(_weighted_layer_norm_bwd_dx, N)[(tile_num,)](
             dx,
             dy,
             _dweight,
