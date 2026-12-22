@@ -31,7 +31,10 @@ from generative_recommenders.common import (
     switch_to_contiguous_if_needed,
     triton_autotune,
 )
-from generative_recommenders.ops.triton.triton_addmm import maybe_triton_addmm_fwd
+from generative_recommenders.ops.triton.triton_addmm import (
+    maybe_split_k_dw_mm,
+    maybe_triton_addmm_fwd,
+)
 from generative_recommenders.ops.triton.triton_fp8 import (
     triton_fp8_rowwise_addmm_fwd,
     triton_hstu_output_fp8_quantize_fwd,
@@ -2595,7 +2598,7 @@ class HSTUComputeOutputFunction(torch.autograd.Function):
         if not ctx.recompute_y_in_backward:
             y = saved_y
         # pyrefly: ignore [missing-attribute]
-        d_output_weight = torch.mm(y.t(), dout)
+        d_output_weight = maybe_split_k_dw_mm(y, dout)
         return (
             dattn,
             du,
