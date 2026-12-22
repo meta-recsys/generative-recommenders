@@ -72,6 +72,15 @@ def _get_layer_norm_fwd_configs() -> List[triton.Config]:
     return configs
 
 
+# Programs per SM for the weighted and swish layer norm backward, which loops
+# each program over an equal share of the rows. In training it often runs
+# beside NCCL kernels that hold whole SMs; with 8 programs per SM, the ones
+# that find no free SM run as a mostly idle second wave (swish, D=512, H100
+# with 24 SMs held: 7.4 ms vs 6.0 ms on a free GPU). 32 smaller shares balance
+# over whichever SMs are free.
+_NORM_BWD_PROGRAMS_PER_SM = 32
+
+
 def _bwd_pre_hook(nargs):
     nargs["DW"].zero_()
     if "DB" in nargs:
@@ -812,7 +821,7 @@ def _triton_weighted_layer_norm_bwd_impl(
         N, D = x.shape
         dx = torch.empty_like(x)
         sms = torch.cuda.get_device_properties(x.device).multi_processor_count
-        tile_num = max(1, min(sms * 8, N // 4))
+        tile_num = max(1, min(sms * _NORM_BWD_PROGRAMS_PER_SM, N // 4))
         _dweight = torch.empty((tile_num, D), dtype=torch.float32, device=x.device)
         _dbias = torch.empty((tile_num, D), dtype=torch.float32, device=x.device)
         dweight = torch.empty((D,), dtype=weight.dtype, device=x.device)
@@ -1865,7 +1874,7 @@ def triton_swish_layer_norm_bwd(
     N, D = x.shape
     dx = torch.empty_like(x)
     sms = torch.cuda.get_device_properties(x.device).multi_processor_count
-    tile_num = max(1, min(sms * 8, N // 4))
+    tile_num = max(1, min(sms * _NORM_BWD_PROGRAMS_PER_SM, N // 4))
     _dweight = torch.empty((tile_num, D), dtype=torch.float32, device=x.device)
     _dbias = torch.empty((tile_num, D), dtype=torch.float32, device=x.device)
     dweight = torch.empty((D,), dtype=weight.dtype, device=x.device)
@@ -1997,7 +2006,7 @@ class SwishLayerNormFunction(torch.autograd.Function):
         N, D = x.shape
         dx = torch.empty_like(x)
         sms = torch.cuda.get_device_properties(x.device).multi_processor_count
-        tile_num = max(1, min(sms * 8, N // 4))
+        tile_num = max(1, min(sms * _NORM_BWD_PROGRAMS_PER_SM, N // 4))
         _dweight = torch.empty((tile_num, D), dtype=torch.float32, device=x.device)
         _dbias = torch.empty((tile_num, D), dtype=torch.float32, device=x.device)
         dweight = torch.empty((D,), dtype=weight.dtype, device=x.device)
