@@ -34,6 +34,7 @@ from generative_recommenders.common import (
 )
 from generative_recommenders.ops.utils import (
     is_sm100_plus,
+    is_sm80,
     is_sm90,
     maybe_register_custom_op,
 )
@@ -69,6 +70,17 @@ def _get_layer_norm_fwd_configs() -> List[triton.Config]:
                     num_warps=num_warps,
                 )
             )
+    return configs
+
+
+def _get_weighted_layer_norm_bwd_dx_configs() -> List[triton.Config]:
+    configs = _get_layer_norm_fwd_configs()
+    maxnreg = 64 if is_sm80() else None
+    for c in configs:
+        # On A100 a 64-register cap fits 32 CTAs per SM instead of 28 at
+        # BLOCK_D=256.
+        if c.kwargs == {"BLOCK_N": 1} and c.num_warps == 1:
+            c.maxnreg = maxnreg
     return configs
 
 
@@ -369,7 +381,7 @@ def _layer_norm_bwd_dx(
 
 
 @triton_autotune(
-    configs=_get_layer_norm_fwd_configs(),
+    configs=_get_weighted_layer_norm_bwd_dx_configs(),
     key=["BLOCK_D", "IS_SWISH"] if _HIP_BWD_DX_PRUNE else ["BLOCK_D"],
     prune_configs_by=_hip_bwd_dx_prune_configs_by(_HIP_BWD_DX_PRUNE),
 )
