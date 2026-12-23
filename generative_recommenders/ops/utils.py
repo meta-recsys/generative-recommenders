@@ -80,6 +80,17 @@ def is_sm90() -> bool:
     return props.major == 9 and props.minor == 0
 
 
+def is_sm80() -> bool:
+    """
+    Check if this is an NVIDIA A100 (sm_80) GPU. Returns False without CUDA and
+    on AMD.
+    """
+    if not torch.cuda.is_available() or torch.version.hip is not None:
+        return False
+    props = torch.cuda.get_device_properties(0)
+    return props.major == 8 and props.minor == 0
+
+
 def is_sm90_plus() -> bool:
     return is_sm100_plus() or is_sm90()
 
