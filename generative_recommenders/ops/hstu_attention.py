@@ -16,6 +16,8 @@
 
 # pyre-strict
 
+import logging
+import math
 from typing import Optional
 
 import torch
@@ -68,8 +70,87 @@ except ImportError:
     )
 from torch.fx._symbolic_trace import is_fx_tracing
 
+# Optional: nvidia-cutlass-dsl is heavy and the kernel is Blackwell-only.
+_CUTEDSL_IMPORT_ERROR: Optional[ImportError] = None
+try:
+    from generative_recommenders.ops.cutedsl.cutedsl_hstu_local_attention import (
+        cutedsl_hstu_local_attention,
+        cutedsl_hstu_local_attention_supported,
+        WINDOW as CUTEDSL_HSTU_WINDOW,
+    )
+except ImportError as e:
+    _CUTEDSL_IMPORT_ERROR = e
+    cutedsl_hstu_local_attention = None
+    cutedsl_hstu_local_attention_supported = None
+    CUTEDSL_HSTU_WINDOW = 32
+
+logger: logging.Logger = logging.getLogger(__name__)
+
 torch.fx.wrap("triton_hstu_mha")
 torch.fx.wrap("triton_cached_hstu_mha")
+
+_CUTEDSL_FALLBACK_WARNED: set[str] = set()
+
+
+def _cutedsl_unsupported_reasons(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    seq_offsets: torch.Tensor,
+    alpha: float,
+    causal: bool,
+    num_softmax_heads: int,
+    max_attn_len: int,
+    min_full_attn_seq_len: int,
+    contextual_seq_len: int,
+    num_targets: Optional[torch.Tensor],
+    attn_scale: Optional[torch.Tensor],
+    dropout_pr: float,
+    training: bool,
+) -> list[str]:
+    """Why HammerKernel.CUTEDSL cannot run this call; empty if it can."""
+    reasons = []
+    H = q.shape[1]
+    if not (math.isfinite(alpha) and alpha > 0):
+        reasons.append(f"alpha={alpha} (needs finite > 0)")
+    if not causal:
+        reasons.append("causal=False")
+    if num_softmax_heads != H:
+        reasons.append(f"num_softmax_heads={num_softmax_heads} (needs every head, {H})")
+    if max_attn_len != CUTEDSL_HSTU_WINDOW:
+        reasons.append(f"max_attn_len={max_attn_len} (needs {CUTEDSL_HSTU_WINDOW})")
+    if min_full_attn_seq_len != 1:
+        reasons.append(f"min_full_attn_seq_len={min_full_attn_seq_len} (needs 1)")
+    if contextual_seq_len != 0:
+        reasons.append(f"contextual_seq_len={contextual_seq_len}")
+    if num_targets is not None:
+        reasons.append("num_targets is set")
+    if attn_scale is not None:
+        reasons.append("attn_scale is set")
+    if training and dropout_pr > 0.0:
+        reasons.append(f"dropout_pr={dropout_pr}")
+    if (
+        cutedsl_hstu_local_attention_supported is not None
+        and not cutedsl_hstu_local_attention_supported(q, k, v, seq_offsets)
+    ):
+        # No shapes with T: it changes every batch and would defeat the warn-once dedup.
+        reasons.append(
+            f"inputs q {q.dtype} head_dim {q.shape[2]}, v {v.dtype} head_dim {v.shape[2]}, "
+            f"seq_offsets {seq_offsets.dtype}, on {q.device.type} "
+            "(needs sm_100+ CUDA, bf16, head_dim 64, T * H * 64 < 2**31, int32 / int64 seq_offsets)"
+        )
+    return reasons
+
+
+def _warn_cutedsl_fallback(reasons: list[str]) -> None:
+    """Warn once per distinct message that a CUTEDSL request runs on Triton."""
+    msg = (
+        "hstu_mha: HammerKernel.CUTEDSL requested but falling back to the Triton kernel: "
+        + "; ".join(reasons)
+    )
+    if msg not in _CUTEDSL_FALLBACK_WARNED:
+        _CUTEDSL_FALLBACK_WARNED.add(msg)
+        logger.warning(msg)
 
 
 @torch.fx.wrap
@@ -230,6 +311,60 @@ def hstu_mha(
             num_targets=num_targets,
             max_attn_len=max_attn_len,
             contextual_seq_len=contextual_seq_len,
+        )
+    elif kernel == HammerKernel.CUTEDSL:
+        if (
+            cutedsl_hstu_local_attention is None
+            or cutedsl_hstu_local_attention_supported is None
+        ):
+            raise ImportError(
+                "The CUTEDSL kernel in hstu_mha is unavailable: "
+                f"{_CUTEDSL_IMPORT_ERROR}"
+            ) from _CUTEDSL_IMPORT_ERROR
+        reasons = _cutedsl_unsupported_reasons(
+            q,
+            k,
+            v,
+            seq_offsets,
+            alpha=alpha,
+            causal=causal,
+            num_softmax_heads=num_softmax_heads,
+            max_attn_len=max_attn_len,
+            min_full_attn_seq_len=min_full_attn_seq_len,
+            contextual_seq_len=contextual_seq_len,
+            num_targets=num_targets,
+            attn_scale=attn_scale,
+            dropout_pr=dropout_pr,
+            training=training,
+        )
+        if not reasons:
+            return cutedsl_hstu_local_attention(q, k, v, seq_offsets, alpha)
+        if num_softmax_heads > 0:
+            # Triton computes SiLU only: falling back would silently change the result.
+            raise ValueError(
+                "hstu_mha: HammerKernel.CUTEDSL does not support this softmax configuration: "
+                + "; ".join(reasons)
+            )
+        _warn_cutedsl_fallback(reasons)
+        return hstu_mha(
+            max_seq_len=max_seq_len,
+            alpha=alpha,
+            q=q,
+            k=k,
+            v=v,
+            seq_offsets=seq_offsets,
+            causal=causal,
+            dropout_pr=dropout_pr,
+            training=training,
+            num_targets=num_targets,
+            attn_scale=attn_scale,
+            max_attn_len=max_attn_len,
+            contextual_seq_len=contextual_seq_len,
+            min_full_attn_seq_len=min_full_attn_seq_len,
+            num_softmax_heads=num_softmax_heads,
+            sort_by_length=sort_by_length,
+            kernel=HammerKernel.TRITON,
+            enable_tma=enable_tma,
         )
     elif kernel == HammerKernel.TRITON_INFERENCE:
         return aot_triton_kernel_wrapper_ragged_hstu_mha(
