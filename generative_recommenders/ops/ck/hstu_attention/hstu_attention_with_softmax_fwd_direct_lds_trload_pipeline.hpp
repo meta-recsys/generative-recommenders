@@ -438,8 +438,8 @@ struct HstuAttentionWithSoftmaxFwdPipelineQRKSVSDirectLdsTrLoad {
             Problem,
             true /*kUseDirectLds*/>());
 
-    const auto& k_dram_desc = k_dram_block_window_tmp.get_bottom_tensor_view()
-                                  .get_tensor_descriptor();
+    const auto k_dram_desc = k_dram_block_window_tmp.get_bottom_tensor_view()
+                                 .get_tensor_descriptor();
 
     // K tile in LDS
     QKVDataType* k_lds_ptr = static_cast<QKVDataType*>(smem_ptr);
@@ -595,8 +595,8 @@ struct HstuAttentionWithSoftmaxFwdPipelineQRKSVSDirectLdsTrLoad {
             true /*kUseTrLoad*/,
             true /*kUseDirectLds*/>());
 
-    const auto& v_dram_desc = v_dram_block_window_tmp.get_bottom_tensor_view()
-                                  .get_tensor_descriptor();
+    const auto v_dram_desc = v_dram_block_window_tmp.get_bottom_tensor_view()
+                                 .get_tensor_descriptor();
     // the dram view is XOR-swizzled per row: group 1 of row 1 maps back to
     // group 0, so the row stride is its offset
     constexpr index_t kVSwizzleUnit =
