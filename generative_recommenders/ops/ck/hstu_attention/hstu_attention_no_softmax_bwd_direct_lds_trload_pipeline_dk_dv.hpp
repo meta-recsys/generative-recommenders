@@ -453,7 +453,7 @@ struct HstuAttentionNoSoftmaxBwdDirectLdsTrLoadPipelineKRVRQS_dK_dV {
         dropout.template MakeRandvalDramWindow<Gemm0Combined>(
             null_randval_window_tmp, i_n0);
 
-    const auto& q_dram_desc =
+    const auto q_dram_desc =
         q_dram_window.get_bottom_tensor_view().get_tensor_descriptor();
 
     // the dram view is XOR-swizzled per row: group 1 of row 1 maps back to
@@ -486,7 +486,7 @@ struct HstuAttentionNoSoftmaxBwdDirectLdsTrLoadPipelineKRVRQS_dK_dV {
         },
         number<2>{});
 
-    const auto& do_dram_desc =
+    const auto do_dram_desc =
         do_dram_window.get_bottom_tensor_view().get_tensor_descriptor();
 
     // the dram view is XOR-swizzled per row: group 1 of row 1 maps back to
