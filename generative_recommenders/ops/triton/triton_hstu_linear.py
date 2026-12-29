@@ -37,7 +37,7 @@ from generative_recommenders.ops.triton.triton_fp8 import (
     triton_hstu_output_fp8_quantize_fwd,
     triton_quantize_fp8_per_row,
 )
-from generative_recommenders.ops.utils import maybe_register_custom_op
+from generative_recommenders.ops.utils import get_num_sms, maybe_register_custom_op
 
 
 def _skip_empty_rows_check() -> bool:
@@ -192,47 +192,33 @@ def _ln_mul_dropout_fwd_rng(  # noqa: C901
     block_id = tl.program_id(0)
     start_row = block_id * BLOCK_N
 
-    # Create block pointers for X, U, and Y
-    X_block_ptr = tl.make_block_ptr(
-        base=X,
-        shape=(N, D),
-        strides=(stride_x, 1),
-        offsets=(start_row, 0),
-        block_shape=(BLOCK_N, BLOCK_D),
-        order=(1, 0),
-    )
-
-    U_block_ptr = tl.make_block_ptr(
-        base=U,
-        shape=(N, D),
-        strides=(stride_u, 1),
-        offsets=(start_row, 0),
-        block_shape=(BLOCK_N, BLOCK_D),
-        order=(1, 0),
-    )
-
-    # Load data blocks
-    x_block = tl.load(X_block_ptr, boundary_check=(0, 1), padding_option="zero").to(
-        tl.float32
-    )
-    u_block = tl.load(U_block_ptr, boundary_check=(0, 1), padding_option="zero").to(
-        tl.float32
-    )
-
     cols = tl.arange(0, BLOCK_D)
     col_mask = cols < D
     rows = start_row + tl.arange(0, BLOCK_N)
     row_mask = rows < N
-    # Pre-compute 2D mask for reuse in dropout and masked operations
+    # Pre-compute 2D mask for reuse in loads, dropout, masked operations, and stores
     mask_2d = row_mask[:, None] & col_mask[None, :]
+    row_offsets_i64 = rows.to(tl.int64)
+
+    # Load data blocks
+    x_block = tl.load(
+        X + row_offsets_i64[:, None] * stride_x + cols[None, :],
+        mask=mask_2d,
+        other=0.0,
+    ).to(tl.float32)
+    u_block = tl.load(
+        U + row_offsets_i64[:, None] * stride_u + cols[None, :],
+        mask=mask_2d,
+        other=0.0,
+    ).to(tl.float32)
 
     # Pre-compute inv_D to replace divisions with multiplications (optimization)
     inv_D = 1.0 / D
 
     if IS_RMS_NORM:
         # RMSNorm normalizes by the root mean square of x itself, so there is
-        # no mean to subtract and nothing to store in Mean. The load above used
-        # padding_option="zero", so out-of-range lanes are already 0 and fall
+        # no mean to subtract and nothing to store in Mean. The masked load above
+        # filled out-of-range lanes with 0, so they fall
         # out of the variance sum on their own. LayerNorm still needs the mask
         # below: subtracting the mean leaves -mean in those lanes.
         x_mean = x_block
@@ -272,8 +258,6 @@ def _ln_mul_dropout_fwd_rng(  # noqa: C901
         u_block = silu_u_block
 
     if TRAINING:
-        # Reuse rows (as int64 for pointer arithmetic) and pre-computed mask_2d
-        row_offsets_i64 = rows.to(tl.int64)
         # Pre-compute loop-invariant values
         dropout_scale = 1.0 / (1.0 - dropout_ratio)
         offsets = row_offsets_i64[:, None] * stride_mask + cols[None, :]
@@ -307,86 +291,21 @@ def _ln_mul_dropout_fwd_rng(  # noqa: C901
             y_keep = tl.load(RANDOM_MASK + offsets, mask=mask_2d, other=True)
             y = tl.where(y_keep, y * dropout_scale, 0.0)
 
+    # Each concatenated slice is D wide, so mask_2d (cols < D) keeps every
+    # store inside its own slice.
+    Y_ptrs = Y + row_offsets_i64[:, None] * stride_y + cols[None, :]
     if CONCAT_U and CONCAT_X:
-        Y_block_ptr_u = tl.make_block_ptr(
-            base=Y,
-            shape=(N, 3 * D),
-            strides=(stride_y, 1),
-            offsets=(start_row, 0),
-            block_shape=(BLOCK_N, BLOCK_D),
-            order=(1, 0),
-        )
-
-        Y_block_ptr_x = tl.make_block_ptr(
-            base=Y,
-            shape=(N, 3 * D),
-            strides=(stride_y, 1),
-            offsets=(start_row, D),
-            block_shape=(BLOCK_N, BLOCK_D),
-            order=(1, 0),
-        )
-
-        Y_block_ptr_y = tl.make_block_ptr(
-            base=Y,
-            shape=(N, 3 * D),
-            strides=(stride_y, 1),
-            offsets=(start_row, 2 * D),
-            block_shape=(BLOCK_N, BLOCK_D),
-            order=(1, 0),
-        )
-
-        tl.store(Y_block_ptr_u, u_block.to(Y.dtype.element_ty), boundary_check=(0, 1))
-        tl.store(Y_block_ptr_x, x_block.to(Y.dtype.element_ty), boundary_check=(0, 1))
-        tl.store(Y_block_ptr_y, y.to(Y.dtype.element_ty), boundary_check=(0, 1))
+        tl.store(Y_ptrs, u_block.to(Y.dtype.element_ty), mask=mask_2d)
+        tl.store(Y_ptrs + D, x_block.to(Y.dtype.element_ty), mask=mask_2d)
+        tl.store(Y_ptrs + 2 * D, y.to(Y.dtype.element_ty), mask=mask_2d)
     elif CONCAT_U:
-        Y_block_ptr_u = tl.make_block_ptr(
-            base=Y,
-            shape=(N, 2 * D),
-            strides=(stride_y, 1),
-            offsets=(start_row, 0),
-            block_shape=(BLOCK_N, BLOCK_D),
-            order=(1, 0),
-        )
-        Y_block_ptr_y = tl.make_block_ptr(
-            base=Y,
-            shape=(N, 2 * D),
-            strides=(stride_y, 1),
-            offsets=(start_row, D),
-            block_shape=(BLOCK_N, BLOCK_D),
-            order=(1, 0),
-        )
-        tl.store(Y_block_ptr_u, u_block.to(Y.dtype.element_ty), boundary_check=(0, 1))
-        tl.store(Y_block_ptr_y, y.to(Y.dtype.element_ty), boundary_check=(0, 1))
+        tl.store(Y_ptrs, u_block.to(Y.dtype.element_ty), mask=mask_2d)
+        tl.store(Y_ptrs + D, y.to(Y.dtype.element_ty), mask=mask_2d)
     elif CONCAT_X:
-        Y_block_ptr_x = tl.make_block_ptr(
-            base=Y,
-            shape=(N, 2 * D),
-            strides=(stride_y, 1),
-            offsets=(start_row, 0),
-            block_shape=(BLOCK_N, BLOCK_D),
-            order=(1, 0),
-        )
-        Y_block_ptr_y = tl.make_block_ptr(
-            base=Y,
-            shape=(N, 2 * D),
-            strides=(stride_y, 1),
-            offsets=(start_row, D),
-            block_shape=(BLOCK_N, BLOCK_D),
-            order=(1, 0),
-        )
-        tl.store(Y_block_ptr_x, x_block.to(Y.dtype.element_ty), boundary_check=(0, 1))
-        tl.store(Y_block_ptr_y, y.to(Y.dtype.element_ty), boundary_check=(0, 1))
+        tl.store(Y_ptrs, x_block.to(Y.dtype.element_ty), mask=mask_2d)
+        tl.store(Y_ptrs + D, y.to(Y.dtype.element_ty), mask=mask_2d)
     else:
-        Y_block_ptr = tl.make_block_ptr(
-            base=Y,
-            shape=(N, D),
-            strides=(stride_y, 1),
-            offsets=(start_row, 0),
-            block_shape=(BLOCK_N, BLOCK_D),
-            order=(1, 0),
-        )
-
-        tl.store(Y_block_ptr, y.to(Y.dtype.element_ty), boundary_check=(0, 1))
+        tl.store(Y_ptrs, y.to(Y.dtype.element_ty), mask=mask_2d)
 
 
 @triton.jit
@@ -1419,7 +1338,7 @@ def _triton_layer_norm_mul_dropout_bwd_impl(
         )
     dx = torch.empty_like(x)
     du = torch.empty_like(u)
-    sms = torch.cuda.get_device_properties(x.device).multi_processor_count
+    sms = get_num_sms(x.device)
     tile_num = max(1, min(sms * 64, N // 4))
     _dweight = torch.empty((tile_num, D), dtype=torch.float32, device=x.device)
     _dbias = torch.empty((tile_num, D), dtype=torch.float32, device=x.device)
@@ -2444,6 +2363,7 @@ class HSTUComputeOutputFunction(torch.autograd.Function):
                     silu_u=silu_u,
                     concat_u=concat_u,
                     concat_x=concat_x,
+                    mul_u_activation_type=mul_u_activation_type,
                     seed=seed,
                     use_rms_norm=use_rms_norm,
                 )
@@ -3023,7 +2943,7 @@ def helion_layer_norm_mul_dropout_bwd(
         )
     dx = torch.empty_like(x)
     du = torch.empty_like(u)
-    sms = torch.cuda.get_device_properties(x.device).multi_processor_count
+    sms = get_num_sms(x.device)
     tile_num = max(1, min(sms * 64, N // 4))
     _dweight = torch.empty((tile_num, D), dtype=torch.float32, device=x.device)
     _dbias = torch.empty((tile_num, D), dtype=torch.float32, device=x.device)
