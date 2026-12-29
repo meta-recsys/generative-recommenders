@@ -296,11 +296,23 @@ class SequentialTransductionUnitJagged(torch.nn.Module):
             x_offsets: (B + 1) x int32.
             all_timestamps: optional (B, N) x int64.
             invalid_attn_mask: (B, N, N) x float, each element in {0, 1}.
-            delta_x_offsets: optional 2-tuple ((B,) x int32, (B,) x int32).
-                For the 1st element in the tuple, each element is in [0, x_offsets[-1]). For the
-                2nd element in the tuple, each element is in [0, N).
+            delta_x_offsets: optional 2-tuple ((B,) x int64, (B,) x int64),
+                on the device of the cache. Updates `cache` instead of
+                running a full pass: each sequence b recomputes exactly one
+                of its existing items, at local position p_b < N_b. The 1st
+                element holds the jagged indices x_offsets[b] + p_b, in
+                [0, x_offsets[-1]), used for x, v and the outputs. The 2nd
+                element holds p_b, in [0, N), used for the padded q and k.
+                For example, with x_offsets = [0, 2, 5] and N = 4, updating
+                the last item of each sequence uses ([1, 4], [1, 2]), i.e.
+                rows [1, 6] of the padded q and k flattened to (B * N, -1).
+                x must still have all x_offsets[-1] rows, with the new
+                inputs at the 1st element's indices.
             cache: Optional 4-tuple of (v, padded_q, padded_k, output) from prior runs,
-                where all except padded_q, padded_k are jagged.
+                where all except padded_q, padded_k are jagged. Required with
+                delta_x_offsets, which updates it in place: only the selected
+                rows change, and the outputs of the other rows are not
+                recomputed.
         Returns:
             x' = f(x), (\sum_i N_i, D) x float.
         """
@@ -474,10 +486,19 @@ class HSTUJagged(torch.nn.Module):
             x_offsets: (B + 1) x int32
             all_timestamps: (B, 1 + N) x int64
             invalid_attn_mask: (B, N, N) x float, each element in {0, 1}
+            delta_x_offsets: optional; updates `cache` for one existing
+                item per sequence instead of running a full pass. See
+                SequentialTransductionUnitJagged.forward for the layout.
+            cache: optional list with one state per layer, as returned by an
+                earlier call with the same x_offsets and invalid_attn_mask.
             return_cache_states: bool. True if we should return cache states.
+                A full pass (delta_x_offsets is None) then returns one
+                (v, padded_q, padded_k, output) state per layer, which can be
+                passed back as `cache` together with delta_x_offsets.
 
         Returns:
-            x' = f(x), (\sum_i N_i, D) x float
+            x' = f(x), (\sum_i N_i, D) x float, and the list of cache
+            states (empty unless return_cache_states is True).
         """
         cache_states: List[HSTUCacheState] = []
 
@@ -517,8 +538,10 @@ class HSTUJagged(torch.nn.Module):
             x_offsets: (B + 1) x int32.
             all_timestamps: (B, 1 + N) x int64
             invalid_attn_mask: (B, N, N) x float, each element in {0, 1}.
+            delta_x_offsets, cache, return_cache_states: as in jagged_forward.
+                The cache states use the jagged layout described there.
         Returns:
-            x' = f(x), (B, N, D) x float
+            x' = f(x), (B, N, D) x float, and the list of cache states.
         """
         if len(x.size()) == 3:
             x = torch.ops.fbgemm.dense_to_jagged(x, [x_offsets])[0]
